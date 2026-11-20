@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { boardNotify, type BoardTodoEvent } from "./board-sync.mts";
 
 const TODO_DIR_NAME = ".pi/todos";
 const TODO_PATH_ENV = "PI_TODO_PATH";
@@ -75,6 +76,16 @@ export function displayTodoId(id: string): string {
 
 export function isTodoClosed(status: string): boolean {
 	return ["closed", "done"].includes(status.trim().toLowerCase());
+}
+
+/** Posts routing metadata only; the body is never part of a notice. */
+function notifyBoard(event: BoardTodoEvent, todo: TodoRecord): void {
+	boardNotify(event, {
+		id: todo.id,
+		displayId: displayTodoId(todo.id),
+		status: todo.status,
+		title: todo.title,
+	});
 }
 
 export function clearAssignmentIfClosed(todo: TodoFrontMatter): void {
@@ -664,9 +675,11 @@ export async function updateTodoStatus(
 	const result = await withTodoLock(todosDir, normalizedId, owner, async () => {
 		const existing = ensureTodoExists(filePath, normalizedId);
 		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
+		const wasClosed = isTodoClosed(existing.status);
 		existing.status = status;
 		clearAssignmentIfClosed(existing);
 		await writeTodoFile(filePath, existing);
+		if (!wasClosed && isTodoClosed(existing.status)) notifyBoard("closed", existing);
 		return existing;
 	}, stealStale);
 
@@ -800,6 +813,7 @@ export async function claimTodoAssignment(
 		if (assigned !== sessionId) {
 			existing.assigned_to_session = sessionId;
 			await writeTodoFile(filePath, existing);
+			notifyBoard("claimed", existing);
 		}
 		return existing;
 	}, force);
@@ -841,6 +855,7 @@ export async function releaseTodoAssignment(
 		}
 		existing.assigned_to_session = undefined;
 		await writeTodoFile(filePath, existing);
+		notifyBoard("released", existing);
 		return existing;
 	}, force);
 
@@ -1013,6 +1028,7 @@ export async function updateTodo(
 				return { error: `Todo ${displayId} is assigned to session ${assigned}. Use force to override.` } as const;
 			}
 
+			const wasClosed = isTodoClosed(existing.status);
 			existing.id = normalizedId;
 			if (patch.title !== undefined) existing.title = patch.title;
 			if (patch.status !== undefined) existing.status = patch.status.trim().toLowerCase();
@@ -1023,6 +1039,7 @@ export async function updateTodo(
 			clearAssignmentIfClosed(existing);
 
 			await writeTodoFile(filePath, existing);
+			if (!wasClosed && isTodoClosed(existing.status)) notifyBoard("closed", existing);
 			return existing;
 		},
 		force,

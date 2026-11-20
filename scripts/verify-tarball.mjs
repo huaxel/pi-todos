@@ -38,7 +38,7 @@ try {
     process.platform === "win32" ? "junction" : "dir",
   );
 
-  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/cli.mts", "dist/cli.mjs", "dist/store.mjs", "CHANGELOG.md"]) {
+  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/board-sync.mts", "project-todo/cli.mts", "dist/cli.mjs", "dist/store.mjs", "dist/board-sync.mjs", "CHANGELOG.md"]) {
     if (!existsSync(path.join(installed, file))) fail(`${file} is missing from the tarball`);
   }
 

@@ -4,8 +4,6 @@ A file-backed project backlog shared by Pi's `/todos` interactive list, the agen
 
 ## Install
 
-From the npm registry:
-
 ```sh
 pi install npm:@juanbenjumea/pi-todos
 ```
@@ -50,6 +48,18 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 - The backlog's own `.gitignore` excludes `*.lock`, `settings.json`, and `.trash/`. Ignore rules do not untrack files you already added.
 - List and validate warn if Git ignores the backlog, which happens when other rules defeat the exception. A custom `PI_TODO_PATH` keeps its own project ignore rules.
 - With files from the backlog in the Git index, automatic cleanup defaults to off. Otherwise it moves todos that have been closed and untouched for seven days to `.trash/` on Pi startup. An explicit `gc` in the backlog's `settings.json` overrides the default.
+
+## Optional Vercel Board sync
+
+The todo files remain the source of truth. If you also want lifecycle events (claim, release, close) posted to a [Vercel Board](https://vercel.com/docs/board) as a coordination/notification layer, set:
+
+```sh
+PI_BOARD_CHANNEL=general   # channel to post to (required to enable)
+PI_BOARD_PROFILE=pi        # agent profile name for --as (default: pi)
+PI_BOARD_BIN=vercel        # vercel CLI binary (default: vercel)
+```
+
+Only metadata is posted (`[TODO-xxxxxxxx] <event> (status=...) <title>`, labeled `todo=<id>`, with `--no-sync`); todo bodies never leave the repo. The store emits the events, so the `todo` tool, `/todos`, and the `project-todo` CLI all post the same way, and each transition posts once even when surfaces race. Notifications are best-effort and never block: the post is detached, so a missing CLI, a logged-out state, or a slow board leaves the todo operation complete and immediate.
 
 ## Verify
 
