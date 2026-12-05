@@ -1,45 +1,28 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, utimesSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, unlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-const { getTodosDir, acquireLock, splitFrontMatter } = await import("./store.mts");
-const packageEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
-const packageRoot = path.dirname(path.dirname(fileURLToPath(packageEntry)));
-process.env.PI_TEST_PI_ROOT ??= packageRoot;
-const { resolve } = await import("./pi-resolve-hook.mjs");
+import { acquireLock } from "./project-todo/store.mts";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-// Resolve imports from the Pi runtime installed as this package's peer dependency.
-registerHooks({ resolve });
-
-let discoverAndLoadExtensions;
-try {
-  ({ discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent"));
-} catch (error) {
-  console.log(`SKIP: pi runtime not resolvable here (${error.code ?? error.message})`);
-  process.exit(0);
-}
-
-// Derive locations from this file rather than hardcoding one machine's layout.
-const extensionsDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = extensionsDir;
-const agentDir = process.env.PI_CODING_AGENT_DIR ?? packageRoot;
-
-const result = await discoverAndLoadExtensions([path.join(extensionsDir, "index.ts")], repoRoot, agentDir);
-if (result.errors.length) { console.log("LOAD ERRORS:", result.errors.map(e => e.path + ": " + e.error).join("\n")); process.exit(1); }
-const ext = result.extensions.find((e) => e.path.includes("pi-todos") || e.path.endsWith("index.ts"));
-const tool = ext.tools.get("todo");
-const def = tool.definition;
-console.log("definition keys:", Object.keys(def).join(", "));
-console.log("def.name:", def.name, "| def.execute:", typeof def.execute);
-if (typeof def.execute !== "function") process.exit(1);
-
+const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(tmpdir(), "todos-test-"));
-const projectRoot = path.join(tmp, "project");
-const nested = path.join(projectRoot, "src", "nested");
-mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
-mkdirSync(nested, { recursive: true });
+process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
+delete process.env.PI_TODO_PATH;
+const loader = new DefaultResourceLoader({
+  cwd: tmp, agentDir: path.join(tmp, "agent"),
+  settingsManager: SettingsManager.inMemory({ packages: [packageDir] }),
+  noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+});
+await loader.reload();
+const result = loader.getExtensions();
+if (result.errors.length) throw new Error(result.errors.map(e => e.path + ": " + e.error).join("\n"));
+const matches = result.extensions.filter(e => e.tools.has("todo"));
+if (matches.length !== 1) throw new Error(`expected one todo extension, found ${matches.length}`);
+const ext = matches[0];
+const def = ext.tools.get("todo").definition;
+
 const td = path.join(tmp, ".pi", "todos");
 const ctx = {
   cwd: tmp,
@@ -49,8 +32,6 @@ const ctx = {
 };
 const run = (params) => def.execute("call1", params, new AbortController().signal, () => {}, ctx);
 const assert = (cond, msg) => { if (!cond) { console.log("FAIL:", msg); process.exit(1); } console.log("ok:", msg); };
-assert(getTodosDir(nested) === path.join(projectRoot, ".pi", "todos"), "nested cwd resolves todos at project root");
-assert(splitFrontMatter("\uFEFF  " + JSON.stringify({ title: "x" }) + "\n\nbody").frontMatter === JSON.stringify({ title: "x" }), "front matter tolerates BOM and leading whitespace");
 
 const a = await run({ action: "create", title: "Add tests", tags: ["qa"], body: "write tests" });
 assert(a.details.action === "create" && !a.details.error, "create #1");
@@ -69,6 +50,7 @@ r = await run({ action: "list", query: "ship" });
 assert(r.details.todos.length === 1 && r.details.todos[0].id === bId, "list fuzzy query");
 r = await run({ action: "list-all", limit: 1 });
 assert(r.details.todos.length === 1, "list-all limit=1");
+
 const closedForFilter = await run({ action: "create", title: "Closed filter" });
 await run({ action: "update", id: closedForFilter.details.todo.id, status: "closed" });
 r = await run({ action: "list", status: "closed" });
@@ -196,6 +178,175 @@ await run({ action: "delete", id: c2.details.todo.id });
 await run({ action: "delete", id: good.details.todo.id });
 await run({ action: "delete", id: badId });
 
+// A different process (no Pi imports or tool) can work on the same backlog.
+const cli = path.join(packageDir, "project-todo", "cli.mts");
+const standalone = (...args) => spawnSync(process.execPath, [cli, ...args], {
+  cwd: tmp, env: { ...process.env, PI_TODO_PATH: td }, encoding: "utf8",
+});
+const created = standalone("add", "Outside Pi", "Shared notes");
+assert(created.status === 0, `standalone add: ${created.stderr}`);
+const externalId = created.stdout.trim();
+const external = await run({ action: "get", id: externalId });
+assert(external.details.todo?.body.trim() === "Shared notes", "Pi reads CLI-created notes");
+assert(standalone("show", externalId).status === 0, "CLI reads by Pi todo ID");
+const writeLock = path.join(td, `${external.details.todo.id}.lock`);
+writeFileSync(writeLock, JSON.stringify({ session: "another agent" }));
+const blocked = standalone("done", externalId);
+assert(blocked.status !== 0 && blocked.stderr.includes("is locked"), "CLI respects an existing Pi write lock");
+unlinkSync(writeLock);
+assert(standalone("done", externalId).status === 0, "CLI closes an unlocked todo");
+r = await run({ action: "get", id: externalId });
+assert(r.details.todo?.status === "closed", "Pi sees the CLI status update");
+const visible = standalone("list", "--json");
+assert(visible.status === 0 && !JSON.parse(visible.stdout).some(todo => todo.id === r.details.todo.id), "CLI list hides closed todos");
+const all = standalone("list", "--all", "--json");
+assert(all.status === 0 && JSON.parse(all.stdout).some(todo => todo.id === r.details.todo.id), "CLI can list closed todos explicitly");
+const todoCommand = ext.commands.get("todos");
+const theme = { fg: (_color, text) => text, bold: text => text };
+let tuiLines;
+await todoCommand.handler("", {
+  ...ctx, mode: "tui", hasUI: true,
+  ui: { ...ctx.ui, custom: async factory => {
+    const component = factory({ requestRender() {} }, theme, { matches: (key, action) => key === action }, () => {});
+    tuiLines = component.render(100).join("\n");
+    component.handleInput("tui.select.cancel");
+  } },
+});
+assert(tuiLines?.includes("Outside Pi"), "/todos TUI renders a CLI-created todo through the loaded package");
+await run({ action: "delete", id: externalId });
+
+// Real Git fixtures: verify ignore precedence and index membership, not just file text.
+const git = (cwd, ...args) => spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+const init = (name) => {
+  const cwd = path.join(tmp, name);
+  mkdirSync(cwd);
+  const result = git(cwd, "init", "-q");
+  if (result.status !== 0) throw new Error(result.error?.message ?? result.stderr);
+  return cwd;
+};
+const projectCtx = (cwd) => ({ ...ctx, cwd });
+const runIn = (cwd, params) => def.execute("call1", params, new AbortController().signal, () => {}, projectCtx(cwd));
+const startIn = (cwd) => ext.handlers.get("session_start")[0]({ type: "session_start" }, projectCtx(cwd));
+const ignoreWarning = (result) => result.content.some((entry) => /ignored by Git/i.test(entry.text));
+const noRepoIgnores = !existsSync(path.join(tmp, ".gitignore")) && !existsSync(path.join(td, ".gitignore"));
+assert(noRepoIgnores && !ignoreWarning(await run({ action: "list" })), "non-repository todos are unchanged and do not warn");
+
+let gitFailures = 0;
+async function gitTest(name, test) {
+  try { await test(); console.log("ok:", name); }
+  catch (error) { gitFailures++; console.error("FAIL:", name, error.message); }
+}
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+await gitTest("creation makes .pi/todos visible without exposing other .pi files", async () => {
+  const cwd = init("git-visible");
+  const rootIgnore = path.join(cwd, ".gitignore");
+  const original = "# keep this comment\r\n.pi/\r\nother-artifacts";
+  const expected = original + "\r\n!/.pi/\r\n/.pi/*\r\n!/.pi/todos/\r\n";
+  writeFileSync(rootIgnore, original);
+  const first = await runIn(cwd, { action: "create", title: "Version me" });
+  check(readFileSync(rootIgnore, "utf8") === expected, "append the ordered trio without rewriting existing lines");
+  check(git(cwd, "check-ignore", "--", `.pi/todos/${first.details.todo.id}.md`).status === 1, "Git can see the todo");
+  check(git(cwd, "check-ignore", "--", ".pi/cache.json").status === 0, "Git still ignores other .pi state");
+  await runIn(cwd, { action: "create", title: "Version me too" });
+  check(readFileSync(rootIgnore, "utf8") === expected, "second creation is idempotent");
+
+  const equivalent = init("git-equivalent");
+  const equivalentIgnore = path.join(equivalent, ".gitignore");
+  const equivalentText = ".pi/\n!.pi/\n.pi/*\n# backlog\n!.pi/todos\n";
+  writeFileSync(equivalentIgnore, equivalentText);
+  await runIn(equivalent, { action: "create", title: "First todo" });
+  check(readFileSync(equivalentIgnore, "utf8") === equivalentText, "equivalent existing rules are left untouched");
+
+  const layered = init("git-layered-ignores");
+  const layeredIgnore = path.join(layered, ".gitignore");
+  const overridden = ".pi/\n!/.pi/\n/.pi/*\n!/.pi/todos/\n/.pi/todos/\n";
+  writeFileSync(layeredIgnore, overridden);
+  await runIn(layered, { action: "create", title: "First todo" });
+  check(readFileSync(layeredIgnore, "utf8") === overridden, "do not duplicate an existing exception overridden by another rule");
+  check(ignoreWarning(await runIn(layered, { action: "list" })), "warn if another rule still hides the backlog");
+
+  const missing = init("git-no-ignore-file");
+  await runIn(missing, { action: "create", title: "First todo" });
+  check(readFileSync(path.join(missing, ".gitignore"), "utf8") === "!/.pi/\n/.pi/*\n!/.pi/todos/\n", "create a missing root .gitignore");
+});
+
+await gitTest("an unusable project .gitignore does not block creating todos", async () => {
+  const cwd = init("git-unusable-ignore");
+  mkdirSync(path.join(cwd, ".gitignore"));
+  const created = await runIn(cwd, { action: "create", title: "Still writable" });
+  check(existsSync(path.join(cwd, ".pi", "todos", `${created.details.todo.id}.md`)), "the todo was written");
+});
+
+await gitTest("tracked backlog ignores locks, settings, and trash", async () => {
+  const cwd = init("git-local-state");
+  const dir = path.join(cwd, ".pi", "todos");
+  mkdirSync(path.join(dir, ".trash"), { recursive: true });
+  writeFileSync(path.join(dir, "deadbeef.md"), "{}\n");
+  check(git(cwd, "add", "--", ".pi/todos/deadbeef.md").status === 0, "fixture todo is indexed");
+  writeFileSync(path.join(dir, "deadbeef.lock"), "{}");
+  writeFileSync(path.join(dir, "settings.json"), "{}");
+  writeFileSync(path.join(dir, ".trash", "old.md"), "{}");
+  await startIn(cwd);
+  check(readFileSync(path.join(dir, ".gitignore"), "utf8") === "*.lock\nsettings.json\n.trash/\n", "todo directory has local ignore rules");
+  const listed = git(cwd, "ls-files", "--others", "--exclude-standard", "--", ".pi/todos/");
+  check(listed.status === 0 && listed.stdout.trim() === ".pi/todos/.gitignore", "only the new ignore file is eligible to stage");
+});
+
+await gitTest("list, list-all, and validate warn about ignored todo directories", async () => {
+  const cwd = init("git-ignored");
+  const rootIgnore = path.join(cwd, ".gitignore");
+  writeFileSync(rootIgnore, ".pi/\n/private backlog/\n");
+  mkdirSync(path.join(cwd, ".pi", "todos"), { recursive: true });
+  for (const action of ["list", "list-all", "validate"]) {
+    check(ignoreWarning(await runIn(cwd, { action })), `${action} warns about the ignored directory`);
+  }
+  const cliList = spawnSync(process.execPath, [cli, "list", "--json"], { cwd, encoding: "utf8" });
+  check(cliList.status === 0 && /ignored by Git/i.test(cliList.stderr) && JSON.parse(cliList.stdout).length === 0,
+    "CLI warns on stderr without contaminating its JSON output");
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = path.join(tmp, "no-git-on-path");
+    check(!ignoreWarning(await runIn(cwd, { action: "list" })), "Git unavailable does not warn");
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
+  const visible = init("git-no-warning");
+  check(!ignoreWarning(await runIn(visible, { action: "validate" })), "visible directory does not warn");
+  const before = process.env.PI_TODO_PATH;
+  try {
+    process.env.PI_TODO_PATH = "private backlog";
+    await runIn(cwd, { action: "create", title: "Override todo" });
+    check(existsSync(path.join(cwd, "private backlog")), "override is still relative to cwd");
+    check(ignoreWarning(await runIn(cwd, { action: "list" })), "override uses its own ignore status");
+    check(readFileSync(rootIgnore, "utf8") === ".pi/\n/private backlog/\n", "override does not change the default path's ignore rules");
+  } finally {
+    if (before === undefined) delete process.env.PI_TODO_PATH;
+    else process.env.PI_TODO_PATH = before;
+  }
+});
+
+await gitTest("GC is off by default for indexed todos, but explicit settings win", async () => {
+  const cwd = init("git-gc");
+  const dir = path.join(cwd, ".pi", "todos");
+  mkdirSync(dir, { recursive: true });
+  const oldClosed = '{"title":"Old closed todo","status":"closed","created_at":"2000-01-01T00:00:00Z"}\n';
+  const file = path.join(dir, "deadbeef.md");
+  writeFileSync(file, oldClosed);
+  await startIn(cwd);
+  check(!existsSync(file), "untracked backlog retains the seven-day default");
+  writeFileSync(file, oldClosed);
+  check(git(cwd, "add", "--", ".pi/todos/deadbeef.md").status === 0, "fixture todo is indexed");
+  await startIn(cwd);
+  check(existsSync(file), "indexed backlog keeps old closed todos by default");
+  writeFileSync(path.join(dir, "settings.json"), '{"gc":true}');
+  await startIn(cwd);
+  check(!existsSync(file) && existsSync(path.join(dir, ".trash", "deadbeef.md")), "explicit gc:true still moves old closed todos to trash");
+});
+if (gitFailures) process.exit(1);
 
 console.log("\nALL TODOS TESTS PASSED");
 process.exit(0);

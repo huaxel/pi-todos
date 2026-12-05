@@ -1,34 +1,33 @@
-# @juanbenjumea/pi-todos
+# Pi Todos
 
-A Pi extension for project-scoped, file-backed todos. It provides an interactive `/todos` manager and a `todo` agent tool. Items live in `.pi/todos` as Markdown files with JSON front matter, so they remain inspectable and can be shared across sessions and other tools.
+A file-backed project backlog shared by Pi's `/todos` interactive list, the agent's `todo` tool, and the standalone `project-todo` CLI.
 
-## Install
-
-In Pi, install the package with:
-
-```text
-/package install npm:@juanbenjumea/pi-todos
-```
-
-For local development, load `./index.ts` as a Pi extension from this directory.
-
-## Use
-
-- Run `/todos` to browse and manage project todos.
-- Ask the agent to check or update the project backlog; it can use the `todo` tool to list, create, inspect, update, append notes, claim, release, or close items.
-- Todo IDs are displayed as `TODO-xxxxxxxx`.
-- By default, storage is `<project>/.pi/todos`. Set `PI_TODO_PATH` to use another directory.
-
-The extension uses per-item locks for writes and session claims to make concurrent work visible. It preserves the existing Pi todo file format. Closed-item cleanup behavior and settings are described in the extension source.
-
-## Development
+## Install from GitHub
 
 ```sh
-npm install
-npm test
-npm run typecheck
+pi install git:github.com/huaxel/pi-todos
 ```
 
-## License
+Restart Pi or use `/reload`. Sync updates with `pi update --extensions`. Remove any old local package registration or standalone `todos.ts` copy to avoid duplicate registrations.
 
-MIT
+The standalone CLI uses the same store and can be run with Node 22.18+ from the installed package directory:
+
+```sh
+node project-todo/cli.mts list
+node project-todo/cli.mts add "Write the tests"
+```
+
+On dotfiles-managed hosts, Home Manager exposes that CLI as `project-todo` and points it at Pi's managed Git checkout. Run `pi update --extensions` to populate the checkout; no separate development clone is needed.
+
+## Storage and Git
+
+The backlog lives under `.pi/todos` relative to the project working directory. `PI_TODO_PATH` still selects a different path, absolute or relative to that working directory. All three interfaces use the same files.
+
+- When the default directory is created in Git, the project ignore rules expose `.pi/todos` while keeping the rest of `.pi` ignored. No files are staged automatically.
+- The backlog's own `.gitignore` excludes `*.lock`, `settings.json`, and `.trash/`. Ignore rules do not untrack files you already added.
+- List and validate warn if Git ignores the backlog. If an existing backlog is ignored, update the project's ignore rules before staging it. A custom `PI_TODO_PATH` keeps its own project ignore rules.
+- With files from the backlog in the Git index, automatic cleanup defaults to off. Otherwise it moves todos that have been closed and untouched for seven days to `.trash/` on Pi startup. An explicit `gc` in the backlog's `settings.json` overrides the default.
+
+## Verify
+
+Use Node 24, Git, and `npm ci`, then run `npm run typecheck` and `npm test`.

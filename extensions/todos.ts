@@ -22,7 +22,7 @@
  * Todo storage settings are kept in <todo-dir>/settings.json.
  * Defaults:
  * {
- *   "gc": true,   // delete closed todos older than gcDays on startup
+ *   "gc": true,   // false by default if the backlog has files in the Git index
  *   "gcDays": 7,  // age threshold for GC (days since last update)
  *   "lockTtlMs": 1800000  // optional lock TTL override (default 30 min)
  * }
@@ -65,6 +65,7 @@ import {
 	isTodoClosed,
 	clearAssignmentIfClosed,
 	getTodosDir,
+	getTodoGitWarning,
 	readTodoSettings,
 	getTodoPath,
 	acquireLock,
@@ -80,7 +81,11 @@ import {
 	updateTodoStatus,
 	createTodo,
 	type TodoLockOwner,
-} from "./store.mts";
+} from "../project-todo/store.mts";
+
+function withGitWarning(text: string, warning: string | undefined): string {
+	return warning ? `${warning}\n\n${text}` : text;
+}
 
 function lockOwner(ctx: ExtensionContext): TodoLockOwner {
 	return {
@@ -93,19 +98,14 @@ type KeybindingMatcher = {
 	matches: (keyData: string, keybinding: keyof Keybindings) => boolean;
 };
 
+const TODO_ACTIONS = [
+	"list", "list-all", "get", "create", "update", "append", "delete", "claim", "release", "validate",
+] as const;
+
+type TodoAction = (typeof TODO_ACTIONS)[number];
+
 const TodoParams = Type.Object({
-	action: StringEnum([
-		"list",
-		"list-all",
-		"get",
-		"create",
-		"update",
-		"append",
-		"delete",
-		"claim",
-		"release",
-		"validate",
-	] as const),
+	action: StringEnum(TODO_ACTIONS),
 	id: Type.Optional(
 		Type.String({ description: "Todo id (TODO-<hex> or raw hex filename)" }),
 	),
@@ -127,18 +127,6 @@ const TodoParams = Type.Object({
 	),
 });
 
-type TodoAction =
-	| "list"
-	| "list-all"
-	| "get"
-	| "create"
-	| "update"
-	| "append"
-	| "delete"
-	| "claim"
-	| "release"
-	| "validate";
-
 type TodoOverlayAction = "back" | "work";
 
 type TodoMenuAction =
@@ -153,13 +141,13 @@ type TodoMenuAction =
 	| "view";
 
 type TodoToolDetails =
-	| { action: "list" | "list-all"; todos: TodoFrontMatter[]; currentSessionId?: string; error?: string }
+	| { action: "list" | "list-all"; todos: TodoFrontMatter[]; currentSessionId?: string; warning?: string; error?: string }
 	| {
 			action: "get" | "create" | "update" | "append" | "delete" | "claim" | "release";
 			todo: TodoRecord;
 			error?: string;
 	  }
-	| { action: "validate"; todos: TodoFrontMatter[]; issues: number; repaired: number; error?: string };
+	| { action: "validate"; todos: TodoFrontMatter[]; issues: number; repaired: number; warning?: string; error?: string };
 
 function buildTodoSearchText(todo: TodoFrontMatter): string {
 	const tags = todo.tags.join(" ");
@@ -1179,6 +1167,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		const todosDir = getTodosDir(ctx.cwd);
 		if (!existsSync(todosDir)) return;
+		await ensureTodosDir(todosDir);
 		const settings = await readTodoSettings(todosDir);
 		const gcMoveFailures = await garbageCollectTodos(todosDir, settings, ctx);
 		if (gcMoveFailures > 0 && ctx.hasUI) {
@@ -1241,9 +1230,10 @@ export default function todosExtension(pi: ExtensionAPI) {
 						? eligibleTodos.slice(0, Math.floor(limit))
 						: eligibleTodos;
 					const currentSessionId = ctx.sessionManager.getSessionId();
+					const warning = await getTodoGitWarning(todosDir);
 					return {
-						content: [{ type: "text", text: serializeTodoListForAgent(listedTodos) }],
-						details: { action: "list", todos: listedTodos, currentSessionId },
+						content: [{ type: "text", text: withGitWarning(serializeTodoListForAgent(listedTodos), warning) }],
+						details: { action: "list", todos: listedTodos, currentSessionId, warning },
 					};
 				}
 
@@ -1251,9 +1241,10 @@ export default function todosExtension(pi: ExtensionAPI) {
 					const todos = await listTodos(todosDir);
 					const filtered = filterTodosForTool(todos, params);
 					const currentSessionId = ctx.sessionManager.getSessionId();
+					const warning = await getTodoGitWarning(todosDir);
 					return {
-						content: [{ type: "text", text: serializeTodoListForAgent(filtered) }],
-						details: { action: "list-all", todos: filtered, currentSessionId },
+						content: [{ type: "text", text: withGitWarning(serializeTodoListForAgent(filtered), warning) }],
+						details: { action: "list-all", todos: filtered, currentSessionId, warning },
 					};
 				}
 
@@ -1296,7 +1287,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 							details: { action: "create", error: "title required" },
 						};
 					}
-					const result = await createTodo(todosDir, params as Pick<TodoRecord, "title"> & Partial<Pick<TodoRecord, "tags" | "status" | "due" | "body">>, lockOwner(ctx));
+					const result = await createTodo(todosDir, { ...params, title: params.title }, lockOwner(ctx));
 
 					if (typeof result === "object" && "error" in result) {
 						return {
@@ -1486,13 +1477,15 @@ export default function todosExtension(pi: ExtensionAPI) {
 
 				case "validate": {
 					const outcome = await validateTodos(todosDir, Boolean(params.repair));
+					const warning = await getTodoGitWarning(todosDir);
 					return {
-						content: [{ type: "text", text: serializeValidateResult(outcome) }],
+						content: [{ type: "text", text: withGitWarning(serializeValidateResult(outcome), warning) }],
 						details: {
 							action: "validate",
 							todos: outcome.todos,
 							issues: outcome.issues.length,
 							repaired: outcome.repaired,
+						warning,
 						},
 					};
 				}
@@ -1566,7 +1559,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 						text = appendExpandHint(theme, text);
 					}
 				}
-				return new Text(text, 0, 0);
+				return new Text(withGitWarning(text, details.warning && theme.fg("warning", details.warning)), 0, 0);
 			}
 
 			if (!("todo" in details)) {
@@ -1609,10 +1602,12 @@ export default function todosExtension(pi: ExtensionAPI) {
 			const currentSessionId = ctx.sessionManager.getSessionId();
 			const searchTerm = (args ?? "").trim();
 
+			const warning = await getTodoGitWarning(todosDir);
 			if (ctx.mode !== "tui") {
-				ctx.ui.notify(formatTodoList(todos), "info");
+				console.log(withGitWarning(formatTodoList(todos), warning));
 				return;
 			}
+			if (warning) ctx.ui.notify(warning, "warning");
 
 			let nextPrompt: string | null = null;
 			const rootTui: { current: TUI | null } = { current: null };
@@ -1623,7 +1618,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 				let deleteConfirm: TodoDeleteConfirmComponent | null = null;
 				let activeComponent:
 					| {
-							render: (width: number) => string[];
+							render: (width: number) => readonly string[];
 							invalidate: () => void;
 							handleInput?: (data: string) => void;
 							focused?: boolean;
@@ -1634,7 +1629,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 				const setActiveComponent = (
 					component:
 						| {
-								render: (width: number) => string[];
+								render: (width: number) => readonly string[];
 								invalidate: () => void;
 								handleInput?: (data: string) => void;
 								focused?: boolean;

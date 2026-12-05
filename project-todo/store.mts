@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -8,10 +10,10 @@ const TODO_PATH_ENV = "PI_TODO_PATH";
 const TODO_SETTINGS_NAME = "settings.json";
 const TODO_ID_PREFIX = "TODO-";
 const TODO_ID_PATTERN = /^[a-f0-9]{8}$/i;
-const DEFAULT_TODO_SETTINGS = {
-	gc: true,
-	gcDays: 7,
-};
+const DEFAULT_GC_DAYS = 7;
+const PROJECT_IGNORE_RULES = ["!/.pi/", "/.pi/*", "!/.pi/todos/"];
+const LOCAL_IGNORE_RULES = ["*.lock", TODO_SETTINGS_NAME, ".trash/"];
+const runGit = promisify(execFile);
 const LOCK_TTL_MS = 30 * 60 * 1000;
 const MIN_LOCK_TTL_MS = 5 * 1000;
 
@@ -97,36 +99,75 @@ function sortTodos(todos: TodoFrontMatter[]): TodoFrontMatter[] {
 	});
 }
 
-function findProjectRoot(cwd: string): string {
-	const original = path.resolve(cwd);
-	let current = original;
-	while (true) {
-		if (existsSync(path.join(current, ".git"))) return current;
-		const parent = path.dirname(current);
-		if (parent === current) return original;
-		current = parent;
+export function getTodosDir(cwd: string): string {
+	const overridePath = process.env[TODO_PATH_ENV];
+	if (overridePath && overridePath.trim()) {
+		return path.resolve(cwd, overridePath.trim());
+	}
+	return path.resolve(cwd, TODO_DIR_NAME);
+}
+
+async function gitIgnoreStatus(cwd: string, dirOrFile: string): Promise<boolean | undefined> {
+	try {
+		await runGit("git", ["check-ignore", "--quiet", "--no-index", "--", dirOrFile], { cwd, windowsHide: true });
+		return true;
+	} catch (error) {
+		// Git uses 1 for a visible path; anything else means no reliable check.
+		if ((error as { code?: number | string })?.code === 1) return false;
+		return undefined;
 	}
 }
 
-export function getTodosDir(cwd: string): string {
-	const root = findProjectRoot(cwd);
-	const overridePath = process.env[TODO_PATH_ENV];
-	if (overridePath && overridePath.trim()) {
-		return path.resolve(root, overridePath.trim());
+export async function getTodoGitWarning(todosDir: string): Promise<string | undefined> {
+	// Use an existing ancestor so list and validate also work before the backlog exists.
+	let cwd = todosDir;
+	while (!(await fs.stat(cwd).catch(() => undefined))?.isDirectory()) {
+		const parent = path.dirname(cwd);
+		if (parent === cwd) return undefined;
+		cwd = parent;
 	}
-	return path.resolve(root, TODO_DIR_NAME);
+	const relative = path.relative(cwd, todosDir).split(path.sep).join("/");
+	const ignored = await gitIgnoreStatus(cwd, relative ? `./${relative}/` : "./");
+	if (ignored) return "Warning: the todo directory is ignored by Git. Check the project's Git ignore rules before staging the backlog.";
+	return undefined;
+}
+
+async function hasIndexedFiles(todosDir: string): Promise<boolean> {
+	try {
+		// Git tracks files, not directories. Test the index, not just visibility.
+		const { stdout } = await runGit("git", ["ls-files", "-z", "--", "."], { cwd: todosDir, windowsHide: true });
+		return stdout.length > 0;
+	} catch {
+		return false;
+	}
+}
+
+async function readIgnoreFile(file: string): Promise<string | undefined> {
+	try {
+		return await fs.readFile(file, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+async function appendIgnoreRules(file: string, existing: string, rules: string[]) {
+	if (!rules.length) return;
+	const newline = existing.match(/\r?\n/)?.[0] ?? "\n";
+	const separator = existing && !existing.endsWith("\n") ? newline : "";
+	await fs.appendFile(file, `${separator}${rules.join(newline)}${newline}`, "utf8");
 }
 
 function getTodoSettingsPath(todosDir: string): string {
 	return path.join(todosDir, TODO_SETTINGS_NAME);
 }
 
-function normalizeTodoSettings(raw: Partial<TodoSettings>): TodoSettings {
-	const gc = raw.gc ?? DEFAULT_TODO_SETTINGS.gc;
+function normalizeTodoSettings(raw: Partial<TodoSettings>, defaultGc = true): TodoSettings {
+	const gc = raw.gc ?? defaultGc;
 	const gcDays =
 		typeof raw.gcDays === "number" && Number.isFinite(raw.gcDays)
 			? raw.gcDays
-			: DEFAULT_TODO_SETTINGS.gcDays;
+			: DEFAULT_GC_DAYS;
 	const lockTtlMs =
 		typeof raw.lockTtlMs === "number" && Number.isFinite(raw.lockTtlMs) && raw.lockTtlMs >= MIN_LOCK_TTL_MS
 			? Math.floor(raw.lockTtlMs)
@@ -138,18 +179,18 @@ function normalizeTodoSettings(raw: Partial<TodoSettings>): TodoSettings {
 	};
 }
 
-export async function readTodoSettings(todosDir: string): Promise<TodoSettings> {
-	const settingsPath = getTodoSettingsPath(todosDir);
-	let data: Partial<TodoSettings> = {};
-
+async function readTodoSettingsData(todosDir: string): Promise<Partial<TodoSettings>> {
 	try {
-		const raw = await fs.readFile(settingsPath, "utf8");
-		data = JSON.parse(raw) as Partial<TodoSettings>;
+		const raw = await fs.readFile(getTodoSettingsPath(todosDir), "utf8");
+		return (JSON.parse(raw) as Partial<TodoSettings> | null) ?? {};
 	} catch {
-		data = {};
+		return {};
 	}
+}
 
-	return normalizeTodoSettings(data);
+export async function readTodoSettings(todosDir: string): Promise<TodoSettings> {
+	const data = await readTodoSettingsData(todosDir);
+	return normalizeTodoSettings(data, data.gc != null || !(await hasIndexedFiles(todosDir)));
 }
 
 export function getTodoPath(todosDir: string, id: string): string {
@@ -291,13 +332,61 @@ export function serializeTodo(todo: TodoRecord): string {
 	return `${frontMatter}\n\n${trimmedBody}\n`;
 }
 
+async function exposeDefaultBacklog(projectDir: string, ignored: boolean): Promise<boolean> {
+	const file = path.join(projectDir, ".gitignore");
+	try {
+		const stat = await fs.lstat(file).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		// Git itself does not follow a symlinked .gitignore. Do not edit its target.
+		if (stat && !stat.isFile()) return false;
+		const existing = await readIgnoreFile(file);
+		// Probe the effect instead of requiring a particular spelling.
+		if (existing !== undefined && !ignored &&
+			await gitIgnoreStatus(projectDir, `./.pi/todo-ignore-probe-${crypto.randomUUID()}`) === true) return false;
+
+		// Don't duplicate an ordered exception defeated by another ignore rule.
+		const equivalentRules = ["!.pi/", ".pi/*", "!.pi/todos/"];
+		let matchedRules = 0;
+		for (const line of (existing ?? "").split(/\r?\n/)) {
+			const rule = line.trimEnd().replace(/^(!?)\//, "$1");
+			const normalized = rule === "!.pi/todos" ? `${rule}/` : rule;
+			if (normalized === equivalentRules[matchedRules]) matchedRules++;
+		}
+		if (matchedRules === equivalentRules.length) return false;
+		await appendIgnoreRules(file, existing ?? "", PROJECT_IGNORE_RULES);
+		return true;
+	} catch (error) {
+		// A read-only project .gitignore shouldn't stop writes to its backlog.
+		if (["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+		throw error;
+	}
+}
+
 export async function ensureTodosDir(todosDir: string) {
-	await fs.mkdir(todosDir, { recursive: true });
+	const created = await fs.mkdir(todosDir, { recursive: true });
+	let ignored = await gitIgnoreStatus(todosDir, "./");
+	if (ignored === undefined) return; // No usable Git worktree.
+
+	const projectDir = path.resolve(todosDir, "../..");
+	if (created && path.resolve(projectDir, TODO_DIR_NAME) === todosDir && await exposeDefaultBacklog(projectDir, ignored)) {
+		ignored = await gitIgnoreStatus(todosDir, "./");
+	}
+
+	// Protect a newly visible backlog before its first git add, and an indexed
+	// backlog even if later ignore rules have hidden the directory itself.
+	if (ignored === false || await hasIndexedFiles(todosDir)) {
+		const file = path.join(todosDir, ".gitignore");
+		const existing = await readIgnoreFile(file) ?? "";
+		const rules = new Set(existing.split(/\r?\n/));
+		await appendIgnoreRules(file, existing, LOCAL_IGNORE_RULES.filter(rule => !rules.has(rule)));
+	}
 }
 
 export async function writeTodoFile(filePath: string, todo: TodoRecord) {
 	todo.updated_at = new Date().toISOString();
-	const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+	const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp.lock`;
 	try {
 		await fs.writeFile(tempPath, serializeTodo(todo), { encoding: "utf8", flag: "wx" });
 		await fs.rename(tempPath, filePath);
@@ -329,7 +418,7 @@ async function moveLockIfMatches(
 	lockPath: string,
 	matches: (info: LockInfo | null, mtimeMs: number) => boolean,
 ): Promise<boolean> {
-	const movedPath = `${lockPath}.move-${crypto.randomBytes(8).toString("hex")}`;
+	const movedPath = `${lockPath}.move-${crypto.randomBytes(8).toString("hex")}.lock`;
 	try {
 		await fs.rename(lockPath, movedPath);
 	} catch {
@@ -359,7 +448,7 @@ export async function acquireLock(
 	const now = Date.now();
 	const session = owner.session ?? null;
 	// Per-directory lock TTL override from <todo-dir>/settings.json.
-	const settings = settingsOverride ?? await readTodoSettings(todosDir);
+	const settings = settingsOverride ?? normalizeTodoSettings(await readTodoSettingsData(todosDir));
 	const lockTtlMs = settings.lockTtlMs ?? LOCK_TTL_MS;
 
 	for (let attempt = 0; attempt < 2; attempt += 1) {

@@ -1,29 +1,51 @@
 {
   "name": "@juanbenjumea/pi-todos",
-  "version": "0.1.0",
-  "description": "File-backed project todos for Pi with an interactive manager and agent tool",
+  "version": "0.2.0",
+  "description": "A shared, file-backed project backlog for Pi",
   "type": "module",
   "license": "MIT",
   "author": "Juan Benjumea",
-  "repository": { "type": "git", "url": "git+https://github.com/huaxel/pi-todos.git" },
-  "engines": { "node": ">=22.7" },
-  "keywords": ["pi-package", "pi-extension", "todos", "task-management"],
-  "pi": { "extensions": ["./index.ts"] },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-tui": "*"
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "todos",
+    "git"
+  ],
+  "engines": {
+    "node": ">=20.3.0"
   },
-  "scripts": {
-    "test": "node --test todos.test.mjs",
-    "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --moduleResolution bundler --module esnext --target esnext --skipLibCheck index.ts store.mts"
+  "pi": {
+    "extensions": [
+      "./extensions/todos.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.1.0",
-    "@earendil-works/pi-ai": "^1.1.0",
-    "@earendil-works/pi-tui": "^1.1.0",
-    "@types/node": "^22.0.0",
-    "typescript": "^5.0.0"
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
+    "@types/node": "22.20.4",
+    "typebox": "1.4.7",
+    "typescript": "5.9.3"
   },
-  "files": ["index.ts", "store.mts", "README.md", "LICENSE"]
+  "scripts": {
+    "test": "node todos.test.mjs",
+    "typecheck": "tsc --noEmit --strict --module nodenext --target esnext --skipLibCheck --allowImportingTsExtensions extensions/todos.ts project-todo/cli.mts",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "files": [
+    "extensions/todos.ts",
+    "project-todo/",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/huaxel/pi-todos.git"
+  }
 }
