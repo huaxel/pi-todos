@@ -364,13 +364,22 @@ async function exposeDefaultBacklog(projectDir: string, ignored: boolean): Promi
 	}
 }
 
-export async function ensureTodosDir(todosDir: string) {
+/**
+ * Prepare the todo directory.
+ *
+ * `expose` asks for the project-level ignore exception even when the directory
+ * already exists: the documented contract is that creating a todo makes the
+ * backlog visible, and a project whose `.pi/todos` predates this tool would
+ * otherwise stay invisible forever.
+ */
+export async function ensureTodosDir(todosDir: string, options: { expose?: boolean } = {}) {
 	const created = await fs.mkdir(todosDir, { recursive: true });
 	let ignored = await gitIgnoreStatus(todosDir, "./");
 	if (ignored === undefined) return; // No usable Git worktree.
 
 	const projectDir = path.resolve(todosDir, "../..");
-	if (created && path.resolve(projectDir, TODO_DIR_NAME) === todosDir && await exposeDefaultBacklog(projectDir, ignored)) {
+	const expose = created || options.expose === true;
+	if (expose && path.resolve(projectDir, TODO_DIR_NAME) === todosDir && await exposeDefaultBacklog(projectDir, ignored)) {
 		ignored = await gitIgnoreStatus(todosDir, "./");
 	}
 
@@ -631,7 +640,7 @@ export async function createTodo(
 	input: Pick<TodoRecord, "title"> & Partial<Pick<TodoRecord, "status" | "tags" | "body" | "due">>,
 	owner: TodoLockOwner = {},
 ): Promise<TodoRecord | { error: string }> {
-	await ensureTodosDir(todosDir);
+	await ensureTodosDir(todosDir, { expose: true });
 	for (let attempt = 0; attempt < 10; attempt += 1) {
 		const id = generateTodoId(todosDir);
 		const todo: TodoRecord = {

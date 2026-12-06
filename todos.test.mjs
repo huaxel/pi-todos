@@ -280,6 +280,26 @@ await gitTest("an unusable project .gitignore does not block creating todos", as
   check(existsSync(path.join(cwd, ".pi", "todos", `${created.details.todo.id}.md`)), "the todo was written");
 });
 
+await gitTest("creation repairs a backlog that already existed while invisible", async () => {
+  const cwd = init("git-preexisting-ignored");
+  const rootIgnore = path.join(cwd, ".gitignore");
+  writeFileSync(rootIgnore, ".pi/\n");
+  const dir = path.join(cwd, ".pi", "todos");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "deadbeef.md"), "{}\n");
+  check(git(cwd, "check-ignore", "--", ".pi/todos/deadbeef.md").status === 0, "fixture backlog starts invisible");
+
+  // Reading the backlog must never edit the project's ignore rules.
+  await runIn(cwd, { action: "list" });
+  check(readFileSync(rootIgnore, "utf8") === ".pi/\n", "list leaves the ignore file alone");
+
+  const created = await runIn(cwd, { action: "create", title: "Version me" });
+  check(readFileSync(rootIgnore, "utf8") === ".pi/\n!/.pi/\n/.pi/*\n!/.pi/todos/\n", "create exposes the pre-existing backlog");
+  check(git(cwd, "check-ignore", "--", `.pi/todos/${created.details.todo.id}.md`).status === 1, "the new todo is visible to Git");
+  check(git(cwd, "check-ignore", "--", ".pi/todos/deadbeef.md").status === 1, "the old todo became visible too");
+  check(git(cwd, "check-ignore", "--", ".pi/cache.json").status === 0, "other .pi state stays ignored");
+});
+
 await gitTest("tracked backlog ignores locks, settings, and trash", async () => {
   const cwd = init("git-local-state");
   const dir = path.join(cwd, ".pi", "todos");
