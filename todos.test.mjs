@@ -199,6 +199,16 @@ r = await run({ action: "get", id: externalId });
 assert(r.details.todo?.status === "closed", "Pi sees the CLI status update");
 const visible = standalone("list", "--json");
 assert(visible.status === 0 && !JSON.parse(visible.stdout).some(todo => todo.id === r.details.todo.id), "CLI list hides closed todos");
+const noRexpad = mkdtempSync(path.join(tmpdir(), "todos-norexpad-"));
+const viewMissing = spawnSync(process.execPath, [cli, "view"], {
+  cwd: tmp, encoding: "utf8",
+  // homedir() reads USERPROFILE on Windows and HOME elsewhere.
+  env: { ...process.env, PI_TODO_PATH: td, HOME: noRexpad, USERPROFILE: noRexpad },
+});
+rmSync(noRexpad, { recursive: true, force: true });
+assert(viewMissing.status === 1, "view fails when rexpad is absent");
+assert(/rexpad/.test(viewMissing.stderr) && /project-todo list/.test(viewMissing.stderr), "view names the missing rexpad and a fallback");
+
 const all = standalone("list", "--all", "--json");
 assert(all.status === 0 && JSON.parse(all.stdout).some(todo => todo.id === r.details.todo.id), "CLI can list closed todos explicitly");
 const todoCommand = ext.commands.get("todos");

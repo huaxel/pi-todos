@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -20,8 +21,12 @@ function plain(text: string): string {
 }
 
 async function view(dir: string) {
-	if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("view needs a terminal");
+	// Report the harder blocker first: without rexpad a terminal would not help.
 	const rexpad = path.join(homedir(), ".local", "bin", "rexpad");
+	if (!existsSync(rexpad)) {
+		throw new Error(`view needs rexpad at ${rexpad} (install Rex); use \`project-todo list\` instead`);
+	}
+	if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("view needs a terminal");
 	const scratch = await mkdtemp(path.join(tmpdir(), "project-todo-"));
 	const env = {
 		HOME: homedir(), XDG_STATE_HOME: scratch,
