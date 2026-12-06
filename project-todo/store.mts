@@ -164,7 +164,8 @@ function collapseRepeatedRules(content: string, rules: string[]): string {
 		const matches = rules.every((rule, offset) => lines[index + offset] === rule);
 		if (matches) {
 			// Keep the first copy of a repeated run and drop the rest.
-			if (out.slice(-rules.length).every((line, offset) => line === rules[offset])) duplicates = true;
+			// `.every` on an empty tail is vacuously true, so check the length first.
+			if (out.length >= rules.length && out.slice(-rules.length).every((line, offset) => line === rules[offset])) duplicates = true;
 			else out.push(...rules);
 			index += rules.length - 1;
 			continue;

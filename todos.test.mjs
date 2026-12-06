@@ -300,6 +300,21 @@ await gitTest("creation repairs a backlog that already existed while invisible",
   check(git(cwd, "check-ignore", "--", ".pi/cache.json").status === 0, "other .pi state stays ignored");
 });
 
+await gitTest("an existing local ignore file is left byte-for-byte", async () => {
+  const cwd = init("git-stable-local-ignore");
+  const dir = path.join(cwd, ".pi", "todos");
+  mkdirSync(dir, { recursive: true });
+  // Rules already at the very start of the file: the case where a vacuous
+  // `.every` on an empty tail would drop them and re-add them behind a blank line.
+  const localIgnore = path.join(dir, ".gitignore");
+  writeFileSync(localIgnore, "*.lock\nsettings.json\n.trash/\n");
+  check(git(cwd, "add", "--", ".pi/todos/.gitignore").status === 0, "fixture ignore file is indexed");
+  check(git(cwd, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "fixture").status === 0, "fixture is committed");
+  await runIn(cwd, { action: "create", title: "First" });
+  check(readFileSync(localIgnore, "utf8") === "*.lock\nsettings.json\n.trash/\n", "local ignore file is untouched");
+  check(git(cwd, "status", "--porcelain", "--", ".pi/todos/.gitignore").stdout.trim() === "", "Git sees no change to it");
+});
+
 await gitTest("concurrent creations keep a single ignore exception", async () => {
   const cwd = init("git-concurrent-create");
   const rootIgnore = path.join(cwd, ".gitignore");
