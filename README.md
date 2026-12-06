@@ -20,12 +20,14 @@ Restart Pi or use `/reload`. Sync updates with `pi update --extensions`. Remove 
 
 `0.2.0` was published by hand, so it carries no build provenance. Later releases are cut from tags and publish through GitHub OIDC with a provenance attestation, which `npm view <pkg> dist.attestations` reports.
 
-The standalone CLI uses the same store and can be run with Node 22.18+ from the installed package directory:
+The standalone CLI uses the same store and runs with Node 22.18+ from a Git install or a checkout of this package:
 
 ```sh
 node project-todo/cli.mts list
 node project-todo/cli.mts add "Write the tests"
 ```
+
+An **npm** install places the package under `node_modules`, where Node refuses to strip TypeScript (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so the CLI cannot run from there. Inside Pi, the `todo` tool and `/todos` work with either install route.
 
 On dotfiles-managed hosts, Home Manager exposes that CLI as `project-todo` and points it at Pi's managed Git checkout. Run `pi update --extensions` to populate the checkout; no separate development clone is needed.
 
