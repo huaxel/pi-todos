@@ -20,14 +20,25 @@ Restart Pi or use `/reload`. Sync updates with `pi update --extensions`. Remove 
 
 `0.2.0` was published by hand, so it carries no build provenance. Later releases are cut from tags and publish through GitHub OIDC with a provenance attestation, which `npm view <pkg> dist.attestations` reports.
 
-The standalone CLI uses the same store and runs with Node 22.18+ from a Git install or a checkout of this package:
+The standalone CLI uses the same store and ships compiled, so it runs from an npm install as well as from a checkout.
+
+From the registry, the package's `project-todo` bin points at the built `dist/cli.mjs`:
+
+```sh
+npx --package @juanbenjumea/pi-todos project-todo list
+npm install -g @juanbenjumea/pi-todos    # then plain `project-todo list`
+```
+
+From a checkout, run the TypeScript sources with Node 22.18+, which strips types outside `node_modules`:
 
 ```sh
 node project-todo/cli.mts list
 node project-todo/cli.mts add "Write the tests"
 ```
 
-An **npm** install places the package under `node_modules`, where Node refuses to strip TypeScript (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so the CLI cannot run from there. Inside Pi, the `todo` tool and `/todos` work with either install route.
+`npm run build` regenerates `dist/`, and `prepack` runs it, so the published tarball carries it while a git checkout does not. That build is the only CLI route that works under `node_modules`, where Node refuses to strip types (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`); a checkout keeps running the `.mts` sources instead, so a git install needs no toolchain. Inside Pi, the `todo` tool and `/todos` work with either install route.
+
+The CLI exposes the same verbs as the `todo` tool: `list` (`--all`, `--json`, `--status`, `--tag`, `--limit`), `show`, `add`, `update`, `append`, `claim`, `release`, `done`, `delete`, `validate` (`--repair`), and `view`. `claim` records `$PI_TODO_SESSION`, else `cli:<user>@<host>`, so one invocation can release what another claimed while an agent's claim still needs `--force`. `validate` exits non-zero when it reports issues and `--repair` resolves them, so it can gate a script.
 
 On dotfiles-managed hosts, Home Manager exposes that CLI as `project-todo` and points it at Pi's managed Git checkout. Run `pi update --extensions` to populate the checkout; no separate development clone is needed.
 
@@ -42,4 +53,12 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 
 ## Verify
 
-Use Node 24, Git, and `npm ci`, then run `npm run typecheck` and `npm test`.
+Use Node 24, Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack`). The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
+
+## Release
+
+1. Bump `version` in `package.json` and commit it.
+2. Tag that commit `v<version>` and push the tag. `Publish to npm` runs the same gates as CI, refuses to republish an existing version, exchanges a GitHub OIDC token for a short-lived npm token, and then verifies the packed artifact is downloadable.
+3. Approve the deployment, if the npm trust configuration requires it.
+
+Trusted publishing is configured per package on npmjs.com (repository `huaxel/pi-todos`, workflow `publish.yml`), so it can only match a package the registry already knows. **The first version of a new package name must be published by hand** — from a checkout, `npm publish --access public` — and its trusted publisher added afterwards. Until then the exchange fails with `OIDC token exchange error - package not found`, which is what happened to `0.2.0`.

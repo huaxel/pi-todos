@@ -704,3 +704,370 @@ export async function createTodo(
 	}
 	return { error: "Failed to generate unique todo id" };
 }
+
+export function getTodoStatus(todo: TodoFrontMatter): string {
+	return todo.status || "open";
+}
+
+export function splitTodosByAssignment(todos: TodoFrontMatter[]): {
+	assignedTodos: TodoFrontMatter[];
+	openTodos: TodoFrontMatter[];
+	closedTodos: TodoFrontMatter[];
+} {
+	const assignedTodos: TodoFrontMatter[] = [];
+	const openTodos: TodoFrontMatter[] = [];
+	const closedTodos: TodoFrontMatter[] = [];
+	for (const todo of todos) {
+		if (isTodoClosed(getTodoStatus(todo))) {
+			closedTodos.push(todo);
+			continue;
+		}
+		if (todo.assigned_to_session) {
+			assignedTodos.push(todo);
+		} else {
+			openTodos.push(todo);
+		}
+	}
+	return { assignedTodos, openTodos, closedTodos };
+}
+
+/**
+ * Exact status/tag filtering shared by the CLI and the agent tool. Fuzzy text
+ * search and limits stay with their callers: the TUI matcher lives in pi-tui,
+ * which the CLI does not depend on.
+ */
+export interface TodoFilter {
+	status?: string;
+	tag?: string;
+}
+
+export function selectTodos(todos: TodoFrontMatter[], filter: TodoFilter = {}): TodoFrontMatter[] {
+	let filtered = todos;
+	const status = filter.status?.trim().toLowerCase();
+	if (status) {
+		filtered = filtered.filter((todo) => {
+			const value = getTodoStatus(todo).toLowerCase();
+			if (status === "open") return !isTodoClosed(value);
+			if (status === "closed") return isTodoClosed(value);
+			return value === status;
+		});
+	}
+	const tag = filter.tag?.trim().toLowerCase();
+	if (tag) {
+		filtered = filtered.filter((todo) => todo.tags.some((entry) => entry.toLowerCase() === tag));
+	}
+	return filtered;
+}
+
+export async function claimTodoAssignment(
+	todosDir: string,
+	id: string,
+	owner: TodoLockOwner,
+	force = false,
+): Promise<TodoRecord | { error: string }> {
+	const validated = validateTodoId(id);
+	if ("error" in validated) {
+		return { error: validated.error };
+	}
+	const normalizedId = validated.id;
+	const filePath = getTodoPath(todosDir, normalizedId);
+	if (!existsSync(filePath)) {
+		return { error: `Todo ${displayTodoId(id)} not found` };
+	}
+	const sessionId = owner.session;
+	if (!sessionId) {
+		// Assigning `undefined` would silently unassign, so refuse instead.
+		return { error: `Todo ${displayTodoId(id)} needs a session id to be claimed` };
+	}
+	const result = await withTodoLock(todosDir, normalizedId, owner, async () => {
+		const existing = ensureTodoExists(filePath, normalizedId);
+		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
+		if (isTodoClosed(existing.status)) {
+			return { error: `Todo ${displayTodoId(id)} is closed` } as const;
+		}
+		const assigned = existing.assigned_to_session;
+		if (assigned && assigned !== sessionId && !force) {
+			return {
+				error: `Todo ${displayTodoId(id)} is already assigned to session ${assigned}. Use force to override.`,
+			} as const;
+		}
+		if (assigned !== sessionId) {
+			existing.assigned_to_session = sessionId;
+			await writeTodoFile(filePath, existing);
+		}
+		return existing;
+	}, force);
+
+	if (typeof result === "object" && "error" in result) {
+		return { error: result.error };
+	}
+
+	return result;
+}
+
+export async function releaseTodoAssignment(
+	todosDir: string,
+	id: string,
+	owner: TodoLockOwner,
+	force = false,
+): Promise<TodoRecord | { error: string }> {
+	const validated = validateTodoId(id);
+	if ("error" in validated) {
+		return { error: validated.error };
+	}
+	const normalizedId = validated.id;
+	const filePath = getTodoPath(todosDir, normalizedId);
+	if (!existsSync(filePath)) {
+		return { error: `Todo ${displayTodoId(id)} not found` };
+	}
+	const sessionId = owner.session;
+	const result = await withTodoLock(todosDir, normalizedId, owner, async () => {
+		const existing = ensureTodoExists(filePath, normalizedId);
+		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
+		const assigned = existing.assigned_to_session;
+		if (!assigned) {
+			return existing;
+		}
+		if (assigned !== sessionId && !force) {
+			return {
+				error: `Todo ${displayTodoId(id)} is assigned to session ${assigned}. Use force to release.`,
+			} as const;
+		}
+		existing.assigned_to_session = undefined;
+		await writeTodoFile(filePath, existing);
+		return existing;
+	}, force);
+
+	if (typeof result === "object" && "error" in result) {
+		return { error: result.error };
+	}
+
+	return result;
+}
+
+export async function deleteTodo(
+	todosDir: string,
+	id: string,
+	owner: TodoLockOwner,
+	stealStale = false,
+): Promise<TodoRecord | { error: string }> {
+	const validated = validateTodoId(id);
+	if ("error" in validated) {
+		return { error: validated.error };
+	}
+	const normalizedId = validated.id;
+	const filePath = getTodoPath(todosDir, normalizedId);
+	if (!existsSync(filePath)) {
+		return { error: `Todo ${displayTodoId(id)} not found` };
+	}
+
+	const result = await withTodoLock(todosDir, normalizedId, owner, async () => {
+		const existing = ensureTodoExists(filePath, normalizedId);
+		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
+		if (existing.assigned_to_session && existing.assigned_to_session !== owner.session && !stealStale) {
+			return { error: `Todo ${displayTodoId(id)} is assigned to session ${existing.assigned_to_session}. Use force to override.` } as const;
+		}
+		const trashDir = path.join(todosDir, ".trash");
+		await fs.mkdir(trashDir, { recursive: true });
+		await fs.rename(filePath, path.join(trashDir, `${normalizedId}-${Date.now()}.md`));
+		return existing;
+	}, stealStale);
+
+	if (typeof result === "object" && "error" in result) {
+		return { error: result.error };
+	}
+
+	return result;
+}
+
+export async function validateTodos(
+	todosDir: string,
+	repair: boolean,
+): Promise<{ issues: Array<{ id: string; problem: string }>; repaired: number; todos: TodoFrontMatter[] }> {
+	const entries = await fs.readdir(todosDir).catch(() => []);
+	const issues: Array<{ id: string; problem: string }> = [];
+	let repaired = 0;
+
+	for (const entry of entries.filter((e) => e.endsWith(".md"))) {
+		const id = entry.slice(0, -3);
+		const filePath = path.join(todosDir, entry);
+		const content = await fs.readFile(filePath, "utf8").catch(() => null);
+		if (content === null) {
+			issues.push({ id, problem: "unreadable" });
+			continue;
+		}
+		const { frontMatter } = splitFrontMatter(content);
+		let frontMatterValid = true;
+		if (!frontMatter) {
+			frontMatterValid = false;
+		} else {
+			try {
+				JSON.parse(frontMatter);
+			} catch {
+				frontMatterValid = false;
+			}
+		}
+		if (frontMatterValid) {
+			continue;
+		}
+		const problem = !frontMatter
+			? "missing or broken JSON front matter"
+			: "invalid JSON front matter";
+		issues.push({ id, problem });
+		if (repair) {
+			const lock = await acquireLock(todosDir, id, {}, true);
+			if (typeof lock === "object") continue;
+			let backupPath: string | undefined;
+			try {
+				const latestContent = await fs.readFile(filePath, "utf8");
+				const latestParts = splitFrontMatter(latestContent);
+				try {
+					JSON.parse(latestParts.frontMatter);
+					continue;
+				} catch { /* still malformed */ }
+				const backupDir = path.join(todosDir, ".trash", "backups");
+				await fs.mkdir(backupDir, { recursive: true });
+				const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+				backupPath = path.join(backupDir, `${id}-${stamp}.md`);
+				await fs.rename(filePath, backupPath);
+				const todo = parseTodoContent(latestContent, id);
+				if (!todo.body.trim()) todo.body = latestContent;
+				if (!todo.title) todo.title = "(untitled)";
+				if (!todo.created_at) todo.created_at = new Date().toISOString();
+				try {
+					await writeTodoFile(filePath, todo);
+				} catch (error) {
+					await fs.rename(backupPath, filePath).catch(() => undefined);
+					throw error;
+				}
+				repaired += 1;
+			} finally {
+				await lock();
+			}
+		}
+	}
+
+	const todos = repair ? await listTodos(todosDir) : [];
+	return { issues, repaired, todos };
+}
+
+export function serializeValidateResult(outcome: {
+	issues: Array<{ id: string; problem: string }>;
+	repaired: number;
+}): string {
+	if (outcome.issues.length === 0) {
+		return "All todo files are valid.";
+	}
+	const lines = [`${outcome.issues.length} todo file(s) with issues:`];
+	for (const issue of outcome.issues) {
+		lines.push(`  ${displayTodoId(issue.id)}: ${issue.problem}`);
+	}
+	if (outcome.repaired > 0) {
+		lines.push(`${outcome.repaired} repaired (originals backed up in .trash/backups).`);
+	}
+	return lines.join("\n");
+}
+
+export interface TodoUpdate {
+	title?: string;
+	status?: string;
+	tags?: string[];
+	body?: string;
+	due?: string;
+}
+
+/** Field updates shared by the agent tool and the CLI. */
+export async function updateTodo(
+	todosDir: string,
+	id: string,
+	patch: TodoUpdate,
+	owner: TodoLockOwner = {},
+	force = false,
+): Promise<TodoRecord | { error: string }> {
+	const validated = validateTodoId(id);
+	if ("error" in validated) {
+		return { error: validated.error };
+	}
+	const normalizedId = validated.id;
+	const displayId = displayTodoId(normalizedId);
+	const filePath = getTodoPath(todosDir, normalizedId);
+	if (!existsSync(filePath)) {
+		return { error: `Todo ${displayId} not found` };
+	}
+
+	const result = await withTodoLock(
+		todosDir,
+		normalizedId,
+		owner,
+		async () => {
+			const existing = ensureTodoExists(filePath, normalizedId);
+			if (!existing) return { error: `Todo ${displayId} not found` } as const;
+			const assigned = existing.assigned_to_session;
+			if (assigned && assigned !== owner.session && !force) {
+				return { error: `Todo ${displayId} is assigned to session ${assigned}. Use force to override.` } as const;
+			}
+
+			existing.id = normalizedId;
+			if (patch.title !== undefined) existing.title = patch.title;
+			if (patch.status !== undefined) existing.status = patch.status.trim().toLowerCase();
+			if (patch.tags !== undefined) existing.tags = patch.tags;
+			if (patch.body !== undefined) existing.body = patch.body;
+			if (patch.due !== undefined) existing.due = patch.due || undefined;
+			if (!existing.created_at) existing.created_at = new Date().toISOString();
+			clearAssignmentIfClosed(existing);
+
+			await writeTodoFile(filePath, existing);
+			return existing;
+		},
+		force,
+	);
+
+	if (typeof result === "object" && "error" in result) {
+		return { error: result.error };
+	}
+
+	return result;
+}
+
+/** Appends notes to a todo under the same assignment guard as `updateTodo`. */
+export async function appendTodoText(
+	todosDir: string,
+	id: string,
+	text: string,
+	owner: TodoLockOwner = {},
+	force = false,
+): Promise<TodoRecord | { error: string }> {
+	const validated = validateTodoId(id);
+	if ("error" in validated) {
+		return { error: validated.error };
+	}
+	const normalizedId = validated.id;
+	const displayId = displayTodoId(normalizedId);
+	const filePath = getTodoPath(todosDir, normalizedId);
+	if (!existsSync(filePath)) {
+		return { error: `Todo ${displayId} not found` };
+	}
+
+	const result = await withTodoLock(
+		todosDir,
+		normalizedId,
+		owner,
+		async () => {
+			const existing = ensureTodoExists(filePath, normalizedId);
+			if (!existing) return { error: `Todo ${displayId} not found` } as const;
+			const assigned = existing.assigned_to_session;
+			if (assigned && assigned !== owner.session && !force) {
+				return { error: `Todo ${displayId} is assigned to session ${assigned}. Use force to override.` } as const;
+			}
+			if (!text.trim()) return existing;
+			return appendTodoBody(filePath, existing, text);
+		},
+		force,
+	);
+
+	if (typeof result === "object" && "error" in result) {
+		return { error: result.error };
+	}
+
+	return result;
+}

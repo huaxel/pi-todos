@@ -1,0 +1,19 @@
+{
+  // The CLI ships as compiled JavaScript so an npm install can run it:
+  // Node refuses to strip TypeScript types inside node_modules. Pi loads the
+  // extension straight from source, so only the CLI entry points are built.
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    // Rewrites `./store.mts` to `./store.mjs` in the emitted files.
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "project-todo",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "include": ["project-todo/**/*.mts"]
+}

@@ -4,10 +4,12 @@
  * `files` decides what ships, so the extension, the CLI, and their imports must
  * all resolve from the tarball alone. Siblings verify a load from the packed
  * artifact for the same reason: a `files` entry that drops a module is invisible
- * until a user installs it.
+ * until a user installs it. The built `dist/` entry is run from a node_modules
+ * path because that is where an npm install puts it, and Node refuses to strip
+ * TypeScript there.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,8 +38,16 @@ try {
     process.platform === "win32" ? "junction" : "dir",
   );
 
-  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/cli.mts"]) {
+  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/cli.mts", "dist/cli.mjs", "dist/store.mjs"]) {
     if (!existsSync(path.join(installed, file))) fail(`${file} is missing from the tarball`);
+  }
+
+  // The built CLI must not import a TypeScript file: Node refuses to strip types
+  // inside node_modules, which is exactly where an npm install puts it.
+  for (const file of ["dist/cli.mjs", "dist/store.mjs"]) {
+    const source = readFileSync(path.join(installed, file), "utf8");
+    const tsImport = source.match(/from\s+["'][^"']*\.mts["']/);
+    if (tsImport) fail(`${file} imports TypeScript (${tsImport[0]}), so an npm install cannot run it`);
   }
 
   const { DefaultResourceLoader, SettingsManager } = await import("@earendil-works/pi-coding-agent");
@@ -73,8 +83,28 @@ try {
     fail("the packed CLI did not list the todo it just created");
   }
 
+  // An npm install lands the package under node_modules, where Node refuses to
+  // strip TypeScript. Run the built entry from there so the published `bin` is
+  // proven where users actually get it.
+  const project = path.join(scratch, "npm-install");
+  const underModules = path.join(project, "node_modules", "@juanbenjumea", "pi-todos");
+  mkdirSync(path.dirname(underModules), { recursive: true });
+  // cpSync carries the peer-node_modules symlink set up above, so the copy
+  // resolves peers exactly like the extracted artifact.
+  cpSync(installed, underModules, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  execFileSync("git", ["init", "-q", "."], { cwd: project, encoding: "utf8" });
+  const bin = path.join(underModules, "dist", "cli.mjs");
+  const binListed = JSON.parse(
+    execFileSync(process.execPath, [bin, "list", "--json"], { cwd: project, encoding: "utf8", env: cliEnv }),
+  );
+  if (!Array.isArray(binListed) || !binListed.some((todo) => todo.title === "Tarball check")) {
+    fail("the built CLI did not run from node_modules, so an npm install would leave it broken");
+  }
+
   console.log(`ok: ${packed} loads the todo tool and /todos command from the packed artifact`);
   console.log(`ok: ${added} written and listed by the packed CLI`);
+  console.log("ok: the built CLI runs from node_modules, where TypeScript stripping is refused");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

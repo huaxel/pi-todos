@@ -87,7 +87,18 @@ jobs:
           PKG=$(node -p "encodeURIComponent(require('./package.json').name)")
           RESPONSE=$(curl -sS -X POST -H "Authorization: Bearer $ID_TOKEN" \
             "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$PKG")
-          echo "$RESPONSE" | jq -e '.token' >/dev/null || { echo "Token exchange failed: $RESPONSE"; exit 1; }
+          if ! echo "$RESPONSE" | jq -e '.token' >/dev/null; then
+            case "$RESPONSE" in
+              *"package not found"*)
+                # Trusted publishers live on the package's registry record, so the
+                # exchange cannot bootstrap a name npm has never seen. Spelling
+                # that out beats echoing raw JSON at 3am (see README, "Release").
+                echo "::error::npm has no record of $PKG, so no trusted publisher can match. Publish the first version by hand and configure the trusted publisher on npmjs.com before tagging a release."
+                ;;
+            esac
+            echo "Token exchange failed: $RESPONSE"
+            exit 1
+          fi
           NPM_TOKEN=$(echo "$RESPONSE" | jq -r '.token')
           echo "::add-mask::$NPM_TOKEN"
           echo "token=$NPM_TOKEN" >> "$GITHUB_OUTPUT"

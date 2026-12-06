@@ -1,3 +1,7 @@
 /node_modules/
 /*.tgz
 /.pi/
+/dist/
+!/.pi/
+/.pi/*
+!/.pi/todos/

@@ -1,6 +1,6 @@
 {
   "name": "@juanbenjumea/pi-todos",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "A shared, file-backed project backlog for Pi",
   "type": "module",
   "license": "MIT",
@@ -13,6 +13,9 @@
   ],
   "engines": {
     "node": ">=20.3.0"
+  },
+  "bin": {
+    "project-todo": "./dist/cli.mjs"
   },
   "pi": {
     "extensions": [
@@ -34,13 +37,16 @@
     "typescript": "5.9.3"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "test": "node todos.test.mjs",
     "typecheck": "tsc --noEmit --strict --module nodenext --target esnext --skipLibCheck --allowImportingTsExtensions extensions/todos.ts project-todo/cli.mts",
-    "prepublishOnly": "npm run typecheck && npm test"
+    "prepublishOnly": "npm run typecheck && npm test",
+    "prepack": "npm run build"
   },
   "files": [
     "extensions/todos.ts",
     "project-todo/",
+    "dist/",
     "README.md",
     "LICENSE"
   ],

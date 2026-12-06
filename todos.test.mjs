@@ -211,6 +211,58 @@ assert(/rexpad/.test(viewMissing.stderr) && /project-todo list/.test(viewMissing
 
 const all = standalone("list", "--all", "--json");
 assert(all.status === 0 && JSON.parse(all.stdout).some(todo => todo.id === r.details.todo.id), "CLI can list closed todos explicitly");
+
+// The CLI exposes the same verbs as the tool, so both surfaces share one store.
+const cliAdd = standalone("add", "CLI parity", "--tag", "cli", "--tag", "parity", "--due", "2026-01-02");
+assert(cliAdd.status === 0, `CLI add with flags: ${cliAdd.stderr}`);
+const cliId = cliAdd.stdout.trim();
+const byTag = JSON.parse(standalone("list", "--tag", "parity", "--json").stdout);
+assert(byTag.length === 1 && byTag[0].id === cliAdd.stdout.trim().slice("TODO-".length), "CLI list --tag filters by tag");
+const withTags = await run({ action: "get", id: cliId });
+assert(withTags.details.todo.tags.join(",") === "cli,parity" && withTags.details.todo.due === "2026-01-02", "CLI add stored repeated --tag and --due");
+
+const claimed = standalone("claim", cliId);
+assert(claimed.status === 0 && /claimed by cli:/.test(claimed.stdout), `CLI claim attributes a stable session: ${claimed.stderr}`);
+const claimedTodo = await run({ action: "get", id: cliId });
+assert(claimedTodo.details.todo.assigned_to_session?.startsWith("cli:"), "Pi sees the CLI claim");
+const blockedUpdate = await run({ action: "update", id: cliId, title: "stolen" });
+assert(blockedUpdate.details.error?.includes("assigned to session"), "the CLI claim blocks another session's update");
+const forcedUpdate = standalone("update", cliId, "--title", "CLI renamed", "--status", "in-progress", "--force");
+assert(forcedUpdate.status === 0, `CLI update with --force: ${forcedUpdate.stderr}`);
+const renamed = await run({ action: "get", id: cliId });
+assert(renamed.details.todo.title === "CLI renamed" && renamed.details.todo.status === "in-progress", "CLI update wrote title and status");
+assert(standalone("release", cliId).status === 0, "CLI release drops its own claim without --force");
+assert((await run({ action: "get", id: cliId })).details.todo.assigned_to_session === undefined, "release cleared the assignment");
+await run({ action: "claim", id: cliId });
+const foreignRelease = standalone("release", cliId);
+assert(foreignRelease.status !== 0 && /assigned to session/.test(foreignRelease.stderr), "CLI release refuses another session's claim");
+assert(standalone("release", cliId, "--force").status === 0, "CLI release --force drops another session's claim");
+assert(standalone("append", cliId, "CLI notes").status === 0, "CLI append writes notes");
+assert((await run({ action: "get", id: cliId })).details.todo.body.includes("CLI notes"), "Pi reads notes the CLI appended");
+
+const limited = standalone("list", "--limit", "1", "--json");
+assert(limited.status === 0 && JSON.parse(limited.stdout).length === 1, "CLI list --limit caps the result");
+assert(standalone("list", "--status", "closed", "--json").status === 0, "CLI list --status closed is accepted");
+const unknownFlag = standalone("list", "--bogus");
+assert(unknownFlag.status !== 0 && unknownFlag.stderr.includes("unknown flag"), "CLI rejects an unknown flag");
+const missingTitle = standalone("add");
+assert(missingTitle.status !== 0 && /needs a title/.test(missingTitle.stderr), "CLI add without a title explains itself");
+
+const malformed = path.join(td, "badc0de1.md");
+writeFileSync(malformed, "no front matter here\n");
+const invalid = standalone("validate");
+assert(invalid.status === 1 && /badc0de1/i.test(invalid.stdout), "CLI validate exits non-zero and names the broken file");
+const repaired = standalone("validate", "--repair");
+assert(repaired.status === 0, `CLI validate --repair succeeds: ${repaired.stderr}`);
+assert(readFileSync(malformed, "utf8").startsWith("{"), "validate --repair rewrote a parseable front matter");
+const repairBackups = readdirSync(path.join(td, ".trash", "backups")).filter(entry => entry.startsWith("badc0de1"));
+assert(repairBackups.length === 1, "validate --repair keeps the original in .trash/backups");
+assert(standalone("validate").status === 0, "a repaired backlog validates clean");
+
+const deleted = standalone("delete", cliId);
+assert(deleted.status === 0, `CLI delete: ${deleted.stderr}`);
+assert(!existsSync(path.join(td, `${cliId.slice("TODO-".length)}.md`)), "CLI delete removed the todo from the backlog");
+assert(readdirSync(path.join(td, ".trash")).some(entry => entry.startsWith(cliId.slice("TODO-".length))), "CLI delete moved the file to .trash");
 const todoCommand = ext.commands.get("todos");
 const theme = { fg: (_color, text) => text, bold: text => text };
 let tuiLines;
