@@ -7,7 +7,7 @@
  * until a user installs it.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,7 +59,22 @@ try {
   if (!tools.has("todo")) fail(`the todo tool did not load from the tarball (tools: ${[...tools].join(", ") || "none"})`);
   if (!commands.has("todos")) fail(`the /todos command did not load from the tarball (commands: ${[...commands].join(", ") || "none"})`);
 
+  // The README tells readers to run the CLI from the installed package
+  // directory, so that path is part of the artifact contract too.
+  const work = path.join(scratch, "work");
+  mkdirSync(work, { recursive: true });
+  execFileSync("git", ["init", "-q", "."], { cwd: work, encoding: "utf8" });
+  const cli = path.join(installed, "project-todo", "cli.mts");
+  const cliEnv = { ...process.env, PI_TODO_PATH: path.join(work, ".pi", "todos"), HOME: scratch, USERPROFILE: scratch };
+  const added = execFileSync(process.execPath, [cli, "add", "Tarball check"], { cwd: work, encoding: "utf8", env: cliEnv }).trim();
+  if (!/^TODO-[0-9a-f]+$/.test(added)) fail(`the packed CLI did not add a todo, printed: ${added}`);
+  const listed = JSON.parse(execFileSync(process.execPath, [cli, "list", "--json"], { cwd: work, encoding: "utf8", env: cliEnv }));
+  if (!Array.isArray(listed) || !listed.some((todo) => todo.title === "Tarball check")) {
+    fail("the packed CLI did not list the todo it just created");
+  }
+
   console.log(`ok: ${packed} loads the todo tool and /todos command from the packed artifact`);
+  console.log(`ok: ${added} written and listed by the packed CLI`);
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
