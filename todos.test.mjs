@@ -300,6 +300,18 @@ await gitTest("creation repairs a backlog that already existed while invisible",
   check(git(cwd, "check-ignore", "--", ".pi/cache.json").status === 0, "other .pi state stays ignored");
 });
 
+await gitTest("concurrent creations keep a single ignore exception", async () => {
+  const cwd = init("git-concurrent-create");
+  const rootIgnore = path.join(cwd, ".gitignore");
+  writeFileSync(rootIgnore, ".pi/\n");
+  mkdirSync(path.join(cwd, ".pi", "todos"), { recursive: true });
+
+  await Promise.all(Array.from({ length: 8 }, (_, index) => runIn(cwd, { action: "create", title: `Concurrent ${index}` })));
+  const text = readFileSync(rootIgnore, "utf8");
+  check((text.match(/^!\/\.pi\/$/gm) ?? []).length === 1, `one exception trio, got ${text.split("\n").filter(line => line === "!/.pi/").length}`);
+  check(text.startsWith(".pi/\n!/.pi/\n/.pi/*\n!/.pi/todos/"), "the rules stay in order after the existing line");
+});
+
 await gitTest("tracked backlog ignores locks, settings, and trash", async () => {
   const cwd = init("git-local-state");
   const dir = path.join(cwd, ".pi", "todos");

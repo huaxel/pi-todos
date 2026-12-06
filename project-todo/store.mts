@@ -151,11 +151,58 @@ async function readIgnoreFile(file: string): Promise<string | undefined> {
 	}
 }
 
-async function appendIgnoreRules(file: string, existing: string, rules: string[]) {
+/** Collapse runs of `rules` that concurrent writers appended more than once. */
+function collapseRepeatedRules(content: string, rules: string[]): string {
+	if (!rules.length) return content;
+	const newline = content.match(/\r?\n/)?.[0] ?? "\n";
+	const trailing = content.endsWith(newline);
+	const lines = content.split(/\r?\n/);
+	if (trailing) lines.pop();
+	let duplicates = false;
+	const out: string[] = [];
+	for (let index = 0; index < lines.length; index += 1) {
+		const matches = rules.every((rule, offset) => lines[index + offset] === rule);
+		if (matches) {
+			// Keep the first copy of a repeated run and drop the rest.
+			if (out.slice(-rules.length).every((line, offset) => line === rules[offset])) duplicates = true;
+			else out.push(...rules);
+			index += rules.length - 1;
+			continue;
+		}
+		out.push(lines[index]);
+	}
+	// Leave untouched files byte-for-byte, including their line endings.
+	if (!duplicates) return content;
+	const joined = out.join(newline);
+	return trailing ? `${joined}${newline}` : joined;
+}
+
+/**
+ * Ensure `rules` appear once, writing the result atomically.
+ *
+ * Appending races: two writers read the same file, both miss the rules, and both
+ * append, leaving duplicates. Whoever renames last wins, so the file is written
+ * from a fresh computation instead, and a repeated run left by an older writer
+ * is collapsed on the way through.
+ */
+async function ensureIgnoreRules(file: string, existing: string, rules: string[]) {
 	if (!rules.length) return;
-	const newline = existing.match(/\r?\n/)?.[0] ?? "\n";
-	const separator = existing && !existing.endsWith("\n") ? newline : "";
-	await fs.appendFile(file, `${separator}${rules.join(newline)}${newline}`, "utf8");
+	const collapsed = collapseRepeatedRules(existing, rules);
+	const lines = new Set(collapsed.split(/\r?\n/).map(line => line.trimEnd()));
+	const missing = rules.filter(rule => !lines.has(rule));
+	if (!missing.length && collapsed === existing) return;
+	const newline = collapsed.match(/\r?\n/)?.[0] ?? "\n";
+	const separator = collapsed && !collapsed.endsWith("\n") ? newline : "";
+	const target = `${collapsed}${separator}${missing.map(rule => `${rule}${newline}`).join("")}`;
+	if (target === existing) return;
+	const temp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+	try {
+		await fs.writeFile(temp, target, "utf8");
+		await fs.rename(temp, file);
+	} catch (error) {
+		await fs.unlink(temp).catch(() => undefined);
+		throw error;
+	}
 }
 
 function getTodoSettingsPath(todosDir: string): string {
@@ -355,7 +402,7 @@ async function exposeDefaultBacklog(projectDir: string, ignored: boolean): Promi
 			if (normalized === equivalentRules[matchedRules]) matchedRules++;
 		}
 		if (matchedRules === equivalentRules.length) return false;
-		await appendIgnoreRules(file, existing ?? "", PROJECT_IGNORE_RULES);
+		await ensureIgnoreRules(file, existing ?? "", PROJECT_IGNORE_RULES);
 		return true;
 	} catch (error) {
 		// A read-only project .gitignore shouldn't stop writes to its backlog.
@@ -388,8 +435,7 @@ export async function ensureTodosDir(todosDir: string, options: { expose?: boole
 	if (ignored === false || await hasIndexedFiles(todosDir)) {
 		const file = path.join(todosDir, ".gitignore");
 		const existing = await readIgnoreFile(file) ?? "";
-		const rules = new Set(existing.split(/\r?\n/));
-		await appendIgnoreRules(file, existing, LOCAL_IGNORE_RULES.filter(rule => !rules.has(rule)));
+		await ensureIgnoreRules(file, existing, LOCAL_IGNORE_RULES);
 	}
 }
 
