@@ -38,7 +38,7 @@ try {
     process.platform === "win32" ? "junction" : "dir",
   );
 
-  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/cli.mts", "dist/cli.mjs", "dist/store.mjs"]) {
+  for (const file of ["extensions/todos.ts", "project-todo/store.mts", "project-todo/cli.mts", "dist/cli.mjs", "dist/store.mjs", "CHANGELOG.md"]) {
     if (!existsSync(path.join(installed, file))) fail(`${file} is missing from the tarball`);
   }
 
@@ -48,6 +48,15 @@ try {
     const source = readFileSync(path.join(installed, file), "utf8");
     const tsImport = source.match(/from\s+["'][^"']*\.mts["']/);
     if (tsImport) fail(`${file} imports TypeScript (${tsImport[0]}), so an npm install cannot run it`);
+  }
+
+  // Pi shows a package changelog on update and matches its sections to the
+  // manifest version, so the newest heading must be the version being published.
+  const manifest = JSON.parse(readFileSync(path.join(installed, "package.json"), "utf8"));
+  const changelog = readFileSync(path.join(installed, "CHANGELOG.md"), "utf8");
+  const newest = changelog.match(/^## +\[?v?(\d+\.\d+\.\d+)/m)?.[1];
+  if (newest !== manifest.version) {
+    fail(`CHANGELOG.md's newest heading is ${newest ?? "missing"}, expected ${manifest.version}`);
   }
 
   const { DefaultResourceLoader, SettingsManager } = await import("@earendil-works/pi-coding-agent");

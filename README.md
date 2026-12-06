@@ -53,11 +53,11 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 
 ## Verify
 
-Use Node 24, Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack`). `npm test` runs the example suite and `properties.test.mjs`, which generates front-matter and lock inputs with fast-check (a dev dependency) instead of enumerating them by hand. The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
+Use Node 24, Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack` and checks the changelog version). `npm test` runs the example suite and `properties.test.mjs`, which generates front-matter and lock inputs with fast-check (a dev dependency) instead of enumerating them by hand. The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
 
 ## Release
 
-1. Bump `version` in `package.json` and commit it.
+1. Bump `version` in `package.json`, add that version's `## [x.y.z]` section to `CHANGELOG.md` (Pi shows it on update, and the tarball gate fails if the newest heading and the manifest disagree), and commit both.
 2. Tag that commit `v<version>` and push the tag. `Publish to npm` runs the same gates as CI, refuses to republish an existing version, exchanges a GitHub OIDC token for a short-lived npm token, and then verifies the packed artifact is downloadable.
 3. Approve the deployment, if the npm trust configuration requires it.
 
