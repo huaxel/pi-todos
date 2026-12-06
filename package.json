@@ -33,12 +33,13 @@
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "22.20.4",
+    "fast-check": "4.11.0",
     "typebox": "1.4.7",
     "typescript": "5.9.3"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "node todos.test.mjs",
+    "test": "node todos.test.mjs && node properties.test.mjs",
     "typecheck": "tsc --noEmit --strict --module nodenext --target esnext --skipLibCheck --allowImportingTsExtensions extensions/todos.ts project-todo/cli.mts",
     "prepublishOnly": "npm run typecheck && npm test",
     "prepack": "npm run build"

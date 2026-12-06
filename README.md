@@ -53,7 +53,7 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 
 ## Verify
 
-Use Node 24, Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack`). The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
+Use Node 24, Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack`). `npm test` runs the example suite and `properties.test.mjs`, which generates front-matter and lock inputs with fast-check (a dev dependency) instead of enumerating them by hand. The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
 
 ## Release
 
