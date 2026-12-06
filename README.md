@@ -23,9 +23,9 @@ On dotfiles-managed hosts, Home Manager exposes that CLI as `project-todo` and p
 
 The backlog lives under `.pi/todos` relative to the project working directory. `PI_TODO_PATH` still selects a different path, absolute or relative to that working directory. All three interfaces use the same files.
 
-- When the default directory is created in Git, the project ignore rules expose `.pi/todos` while keeping the rest of `.pi` ignored. No files are staged automatically.
+- Creating a todo exposes `.pi/todos` in the project ignore rules, whether the directory is new or already existed from an earlier version. The rest of `.pi` stays ignored, nothing is staged automatically, and reading the backlog never edits those rules.
 - The backlog's own `.gitignore` excludes `*.lock`, `settings.json`, and `.trash/`. Ignore rules do not untrack files you already added.
-- List and validate warn if Git ignores the backlog. If an existing backlog is ignored, update the project's ignore rules before staging it. A custom `PI_TODO_PATH` keeps its own project ignore rules.
+- List and validate warn if Git ignores the backlog, which happens when other rules defeat the exception. A custom `PI_TODO_PATH` keeps its own project ignore rules.
 - With files from the backlog in the Git index, automatic cleanup defaults to off. Otherwise it moves todos that have been closed and untouched for seven days to `.trash/` on Pi startup. An explicit `gc` in the backlog's `settings.json` overrides the default.
 
 ## Verify
