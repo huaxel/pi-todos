@@ -2,13 +2,23 @@
 
 A file-backed project backlog shared by Pi's `/todos` interactive list, the agent's `todo` tool, and the standalone `project-todo` CLI.
 
-## Install from GitHub
+## Install
+
+From the npm registry:
+
+```sh
+pi install npm:@juanbenjumea/pi-todos
+```
+
+Or from GitHub, if you prefer to track `main`:
 
 ```sh
 pi install git:github.com/huaxel/pi-todos
 ```
 
 Restart Pi or use `/reload`. Sync updates with `pi update --extensions`. Remove any old local package registration or standalone `todos.ts` copy to avoid duplicate registrations.
+
+`0.2.0` was published by hand, so it carries no build provenance. Later releases are cut from tags and publish through GitHub OIDC with a provenance attestation, which `npm view <pkg> dist.attestations` reports.
 
 The standalone CLI uses the same store and can be run with Node 22.18+ from the installed package directory:
 
