@@ -12,12 +12,17 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
+// The port must stay byte-for-byte faithful, so compare against the original.
+import { fuzzyMatch as tuiFuzzyMatch } from "@earendil-works/pi-tui";
 import {
 	acquireLock,
+	buildTodoSearchText,
 	displayTodoId,
+	fuzzyMatch,
 	formatTodoId,
 	normalizeTodoId,
 	parseTodoContent,
+	searchTodos,
 	serializeTodo,
 	splitFrontMatter,
 	validateTodoId,
@@ -176,6 +181,83 @@ fc.assert(
 	{ numRuns: RUNS },
 );
 check("accepted ids are canonical, re-readable, and idempotent under display");
+
+// --- search ----------------------------------------------------------------
+
+/** Independent oracle: are the query's characters in order inside the text? */
+const isSubsequence = (query, text) => {
+	let index = 0;
+	for (const character of text) {
+		if (character === query[index]) index += 1;
+	}
+	return index === query.length;
+};
+/** The matcher also accepts digits/letters typed in the other order. */
+const swapEnds = (query) => {
+	const lettersFirst = query.match(/^([a-z]+)([0-9]+)$/);
+	if (lettersFirst) return `${lettersFirst[2]}${lettersFirst[1]}`;
+	const digitsFirst = query.match(/^([0-9]+)([a-z]+)$/);
+	if (digitsFirst) return `${digitsFirst[2]}${digitsFirst[1]}`;
+	return undefined;
+};
+const lowerTextArb = textArb.map((text) => text.toLowerCase());
+
+fc.assert(
+	fc.property(lowerTextArb, lowerTextArb, (query, text) => {
+		// Acceptance is exactly "the query is a subsequence of the text" (or its
+		// digits/letters order swapped). A matcher that over- or under-accepts makes
+		// a search result wrong, which is the whole contract.
+		const swapped = swapEnds(query);
+		const expected = isSubsequence(query, text) || (swapped !== undefined && isSubsequence(swapped, text));
+		assert.equal(fuzzyMatch(query, text).matches, expected, `${query} in ${text}`);
+	}),
+	{ numRuns: RUNS },
+);
+check("fuzzyMatch accepts exactly the subsequences of the text");
+
+// At least two characters, so "contiguous" and "scattered" are different texts.
+const queryArb = fc.tuple(lowerTextArb, lowerTextArb).map(([before, after]) => `${before}aa${after}`);
+
+fc.assert(
+	fc.property(lowerTextArb, lowerTextArb, (query, text) => {
+		// Parity with the implementation this was ported from. If pi-tui changes its
+		// scoring, this fails on purpose: the two must be updated together.
+		assert.deepEqual(fuzzyMatch(query, text), tuiFuzzyMatch(query, text));
+	}),
+	{ numRuns: RUNS },
+);
+check("the ported matcher scores exactly like pi-tui's");
+
+fc.assert(
+	fc.property(queryArb, (query) => {
+		// A contiguous hit always beats the same characters spread out, so "the
+		// query as typed" ranks above "those letters somewhere in the text".
+		const contiguous = fuzzyMatch(query, query);
+		const scattered = fuzzyMatch(query, query.split("").join("xx"));
+		assert.ok(contiguous.matches && scattered.matches);
+		assert.ok(contiguous.score < scattered.score, `${query}: ${contiguous.score} vs ${scattered.score}`);
+		// An exact hit is the best match there is for that text.
+		assert.ok(contiguous.score < fuzzyMatch(query, `zz${query}zz`).score);
+	}),
+	{ numRuns: RUNS },
+);
+check("a contiguous match always outscores a scattered one");
+
+fc.assert(
+	fc.property(fc.array(todoArb, { maxLength: 5 }), textArb, (todos, query) => {
+		const tokens = query.trim().split(/\s+/).filter(Boolean);
+		const results = searchTodos(todos, query);
+		const matchesAll = (todo) => tokens.every((token) => fuzzyMatch(token, buildTodoSearchText(todo)).matches);
+		// Soundness: everything returned satisfies every token.
+		for (const todo of results) assert.ok(matchesAll(todo));
+		// Completeness: nothing that satisfies every token was dropped.
+		assert.equal(results.length, todos.filter(matchesAll).length);
+		// An empty query filters and reorders nothing.
+		if (tokens.length === 0) assert.deepEqual(results, todos);
+	}),
+	{ numRuns: RUNS },
+);
+check("searchTodos returns exactly the todos that satisfy every token");
 
 // --- locks -----------------------------------------------------------------
 

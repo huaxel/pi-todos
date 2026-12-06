@@ -48,7 +48,6 @@ import {
 	type SelectItem,
 	Text,
 	TUI,
-	fuzzyMatch,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -82,6 +81,7 @@ import {
 	validateTodos,
 	serializeValidateResult,
 	selectTodos,
+	searchTodos,
 	getTodoStatus,
 	splitTodosByAssignment,
 	type TodoLockOwner,
@@ -152,55 +152,6 @@ type TodoToolDetails =
 			error?: string;
 	  }
 	| { action: "validate"; todos: TodoFrontMatter[]; issues: number; repaired: number; warning?: string; error?: string };
-
-function buildTodoSearchText(todo: TodoFrontMatter): string {
-	const tags = todo.tags.join(" ");
-	const assignment = todo.assigned_to_session ? `assigned:${todo.assigned_to_session}` : "";
-	const due = todo.due ? `due:${todo.due}` : "";
-	return `${formatTodoId(todo.id)} ${todo.id} ${todo.title} ${tags} ${todo.status} ${assignment} ${due}`.trim();
-}
-
-function filterTodos(todos: TodoFrontMatter[], query: string): TodoFrontMatter[] {
-	const trimmed = query.trim();
-	if (!trimmed) return todos;
-
-	const tokens = trimmed
-		.split(/\s+/)
-		.map((token) => token.trim())
-		.filter(Boolean);
-
-	if (tokens.length === 0) return todos;
-
-	const matches: Array<{ todo: TodoFrontMatter; score: number }> = [];
-	for (const todo of todos) {
-		const text = buildTodoSearchText(todo);
-		let totalScore = 0;
-		let matched = true;
-		for (const token of tokens) {
-			const result = fuzzyMatch(token, text);
-			if (!result.matches) {
-				matched = false;
-				break;
-			}
-			totalScore += result.score;
-		}
-		if (matched) {
-			matches.push({ todo, score: totalScore });
-		}
-	}
-
-	return matches
-		.sort((a, b) => {
-			const aClosed = isTodoClosed(a.todo.status);
-			const bClosed = isTodoClosed(b.todo.status);
-			if (aClosed !== bClosed) return aClosed ? 1 : -1;
-			const aAssigned = !aClosed && Boolean(a.todo.assigned_to_session);
-			const bAssigned = !bClosed && Boolean(b.todo.assigned_to_session);
-			if (aAssigned !== bAssigned) return aAssigned ? -1 : 1;
-			return a.score - b.score;
-		})
-		.map((match) => match.todo);
-}
 
 class TodoSelectorComponent extends Container implements Focusable {
 	private searchInput: Input;
@@ -307,7 +258,7 @@ class TodoSelectorComponent extends Container implements Focusable {
 	}
 
 	private applyFilter(query: string): void {
-		this.filteredTodos = filterTodos(this.allTodos, query);
+		this.filteredTodos = searchTodos(this.allTodos, query);
 		this.selectedIndex = 0;
 		this.updateList();
 	}
@@ -816,14 +767,8 @@ function filterTodosForTool(
 	todos: TodoFrontMatter[],
 	params: { tag?: string; status?: string; query?: string; limit?: number },
 ): TodoFrontMatter[] {
-	let filtered = selectTodos(todos, params);
-	const query = params.query?.trim();
-	if (query) {
-		filtered = filterTodos(filtered, query);
-	}
-	const limit = params.limit;
-	if (limit !== undefined && limit > 0) filtered = filtered.slice(0, Math.floor(limit));
-	return filtered;
+	// Status, tag, query, then limit, in the order callers expect.
+	return selectTodos(todos, params);
 }
 
 function serializeTodoListForAgent(todos: TodoFrontMatter[]): string {

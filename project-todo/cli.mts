@@ -29,7 +29,7 @@ import {
 
 const usage = `Usage: project-todo <command> [args] [flags]
 
-  list [--all] [--json] [--status S] [--tag T] [--limit N]
+  list [--all] [--json] [--status S] [--tag T] [--query Q] [--limit N]
   show TODO-ID           Print the todo record as JSON
   add "Title" ["Notes"] [--tag T] [--due D] [--status S]
   update TODO-ID [--title T] [--status S] [--body B] [--due D] [--tag T] [--force]
@@ -44,7 +44,7 @@ const usage = `Usage: project-todo <command> [args] [flags]
 Uses $PI_TODO_PATH or .pi/todos relative to the current directory.
 Claims are attributed to $PI_TODO_SESSION, else cli:<user>@<host>.`;
 
-const VALUE_FLAGS = new Set(["status", "tag", "due", "title", "body", "limit"]);
+const VALUE_FLAGS = new Set(["status", "tag", "query", "due", "title", "body", "limit"]);
 const BOOL_FLAGS = new Set(["all", "json", "force", "repair"]);
 
 interface Parsed {
@@ -190,7 +190,8 @@ async function main([command, ...rest]: string[]) {
 		case "list": {
 			const status = parsed.value("status");
 			const tag = parsed.value("tag");
-			let todos = selectTodos(await listTodos(dir), { status, tag });
+			const query = parsed.value("query");
+			let todos = selectTodos(await listTodos(dir), { status, tag, query });
 			if (!status && !parsed.has("all")) todos = todos.filter(todo => !isTodoClosed(todo.status));
 			const limit = Number(parsed.value("limit") ?? Number.NaN);
 			if (Number.isFinite(limit) && limit > 0) todos = todos.slice(0, Math.floor(limit));

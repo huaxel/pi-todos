@@ -739,6 +739,8 @@ export function splitTodosByAssignment(todos: TodoFrontMatter[]): {
 export interface TodoFilter {
 	status?: string;
 	tag?: string;
+	query?: string;
+	limit?: number;
 }
 
 export function selectTodos(todos: TodoFrontMatter[], filter: TodoFilter = {}): TodoFrontMatter[] {
@@ -756,6 +758,10 @@ export function selectTodos(todos: TodoFrontMatter[], filter: TodoFilter = {}): 
 	if (tag) {
 		filtered = filtered.filter((todo) => todo.tags.some((entry) => entry.toLowerCase() === tag));
 	}
+	const query = filter.query?.trim();
+	if (query) filtered = searchTodos(filtered, query);
+	const limit = filter.limit;
+	if (limit !== undefined && limit > 0) filtered = filtered.slice(0, Math.floor(limit));
 	return filtered;
 }
 
@@ -1070,4 +1076,119 @@ export async function appendTodoText(
 	}
 
 	return result;
+}
+export interface FuzzyMatch {
+	matches: boolean;
+	score: number;
+}
+
+/**
+ * Fuzzy matching, ported from `@earendil-works/pi-tui` (MIT) so the CLI matches
+ * the way the TUI does without depending on a terminal package. A query matches
+ * when its characters appear in order; a lower score is a better match, with
+ * consecutive characters and word boundaries rewarded.
+ */
+function scorePositions(textLower: string, positions: number[]): number {
+	let score = 0;
+	let lastMatchIndex = -1;
+	let consecutiveMatches = 0;
+	for (const i of positions) {
+		if (lastMatchIndex === i - 1) {
+			consecutiveMatches += 1;
+			score -= consecutiveMatches * 5;
+		} else {
+			consecutiveMatches = 0;
+			if (lastMatchIndex >= 0) score += (i - lastMatchIndex - 1) * 2;
+		}
+		if (i === 0 || /[\s\-_./:]/.test(textLower[i - 1])) score -= 10;
+		score += i * 0.1;
+		lastMatchIndex = i;
+	}
+	return score;
+}
+
+function matchQuery(normalizedQuery: string, textLower: string): FuzzyMatch {
+	if (normalizedQuery.length === 0) return { matches: true, score: 0 };
+	if (normalizedQuery.length > textLower.length) return { matches: false, score: 0 };
+
+	const positions: number[] = [];
+	let lastMatchIndex = -1;
+	for (const character of normalizedQuery) {
+		const index = textLower.indexOf(character, lastMatchIndex + 1);
+		if (index === -1) return { matches: false, score: 0 };
+		positions.push(index);
+		lastMatchIndex = index;
+	}
+	let score = scorePositions(textLower, positions);
+	// Greedy alignment can scatter a query over an earlier, unrelated part of the
+	// text, so also score every contiguous occurrence and keep the best.
+	for (let start = textLower.indexOf(normalizedQuery); start !== -1; start = textLower.indexOf(normalizedQuery, start + 1)) {
+		for (let offset = 0; offset < positions.length; offset += 1) positions[offset] = start + offset;
+		score = Math.min(score, scorePositions(textLower, positions));
+	}
+	if (normalizedQuery === textLower) score -= 100;
+	return { matches: true, score };
+}
+
+export function fuzzyMatch(query: string, text: string): FuzzyMatch {
+	const queryLower = query.toLowerCase();
+	const textLower = text.toLowerCase();
+	const primary = matchQuery(queryLower, textLower);
+	if (primary.matches) return primary;
+	// "gpt4" should still find "4gpt": try the digits/letters order swapped.
+	const lettersFirst = queryLower.match(/^(?<letters>[a-z]+)(?<digits>[0-9]+)$/);
+	const digitsFirst = queryLower.match(/^(?<digits>[0-9]+)(?<letters>[a-z]+)$/);
+	const swapped = lettersFirst
+		? `${lettersFirst.groups?.digits ?? ""}${lettersFirst.groups?.letters ?? ""}`
+		: digitsFirst
+			? `${digitsFirst.groups?.letters ?? ""}${digitsFirst.groups?.digits ?? ""}`
+			: "";
+	if (!swapped) return primary;
+	const swappedMatch = matchQuery(swapped, textLower);
+	return swappedMatch.matches ? { matches: true, score: swappedMatch.score + 5 } : primary;
+}
+
+/** Everything a query can match, so ids, tags, assignments, and due dates are searchable. */
+export function buildTodoSearchText(todo: TodoFrontMatter): string {
+	const tags = todo.tags.join(" ");
+	const assignment = todo.assigned_to_session ? `assigned:${todo.assigned_to_session}` : "";
+	const due = todo.due ? `due:${todo.due}` : "";
+	return `${formatTodoId(todo.id)} ${todo.id} ${todo.title} ${tags} ${todo.status} ${assignment} ${due}`.trim();
+}
+
+/** All tokens must match; open work before closed, claimed before unclaimed. */
+export function searchTodos(todos: TodoFrontMatter[], query: string): TodoFrontMatter[] {
+	const tokens = query
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean);
+	if (tokens.length === 0) return todos;
+
+	const matches: Array<{ todo: TodoFrontMatter; score: number }> = [];
+	for (const todo of todos) {
+		const text = buildTodoSearchText(todo);
+		let totalScore = 0;
+		let matched = true;
+		for (const token of tokens) {
+			const result = fuzzyMatch(token, text);
+			if (!result.matches) {
+				matched = false;
+				break;
+			}
+			totalScore += result.score;
+		}
+		if (matched) matches.push({ todo, score: totalScore });
+	}
+
+	return matches
+		.sort((a, b) => {
+			const aClosed = isTodoClosed(a.todo.status);
+			const bClosed = isTodoClosed(b.todo.status);
+			if (aClosed !== bClosed) return aClosed ? 1 : -1;
+			const aAssigned = !aClosed && Boolean(a.todo.assigned_to_session);
+			const bAssigned = !bClosed && Boolean(b.todo.assigned_to_session);
+			if (aAssigned !== bAssigned) return aAssigned ? -1 : 1;
+			return a.score - b.score;
+		})
+		.map((match) => match.todo);
 }

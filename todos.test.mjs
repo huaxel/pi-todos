@@ -259,6 +259,29 @@ const repairBackups = readdirSync(path.join(td, ".trash", "backups")).filter(ent
 assert(repairBackups.length === 1, "validate --repair keeps the original in .trash/backups");
 assert(standalone("validate").status === 0, "a repaired backlog validates clean");
 
+// --- CLI search ------------------------------------------------------------
+const searchAdd = standalone("add", "Searchable widget", "--tag", "parityquery", "--due", "2027-03-04");
+assert(searchAdd.status === 0, `CLI add for search: ${searchAdd.stderr}`);
+const searchId = searchAdd.stdout.trim();
+const searchRaw = searchId.slice("TODO-".length);
+const queryList = (query) => {
+  const result = standalone("list", "--all", "--query", query, "--json");
+  assert(result.status === 0, `CLI list --query ${query}: ${result.stderr}`);
+  return JSON.parse(result.stdout).map((todo) => todo.id);
+};
+assert(queryList("widget").includes(searchRaw), "CLI --query matches a title substring");
+assert(queryList("parityquery").includes(searchRaw), "CLI --query matches a tag");
+assert(queryList("due:2027").includes(searchRaw), "CLI --query matches a due date");
+assert(queryList(searchRaw).includes(searchRaw), "CLI --query matches a todo id");
+assert(queryList("widget parityquery").includes(searchRaw), "CLI --query requires every token");
+assert(!queryList("widget nonexistenttoken").includes(searchRaw), "CLI --query drops todos missing a token");
+const toolSearch = await run({ action: "list-all", query: "parityquery" });
+assert(
+  toolSearch.details.todos.map((todo) => todo.id).join(",") === queryList("parityquery").join(","),
+  "the CLI and the todo tool return the same todos for a query",
+);
+assert(standalone("delete", searchId).status === 0, "search fixture cleaned up");
+
 const deleted = standalone("delete", cliId);
 assert(deleted.status === 0, `CLI delete: ${deleted.stderr}`);
 assert(!existsSync(path.join(td, `${cliId.slice("TODO-".length)}.md`)), "CLI delete removed the todo from the backlog");
