@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `project-todo done` no longer closes a todo another session has claimed; pass `--force` to override, as with `update`.
+- The CLI rejects unknown statuses and invalid due dates, as the `todo` tool already did. The rules now live in the store, so every surface shares them.
+- `project-todo` now rejects unknown `--flag=value` options and rejects values passed to boolean flags (such as `--force=false`).
+- Non-todo Markdown files in `.pi/todos/` (such as `README.md`) are now ignored by `list`, `validate --repair`, startup garbage collection, and backlog detection instead of being treated as broken todos.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

@@ -249,6 +249,56 @@ const backups = readdirSync(path.join(td, ".trash", "backups"));
 assert(backups.some((f) => f.startsWith(badId)), "original backed up before repair");
 r = await run({ action: "validate" });
 assert(r.details.issues === 0, "validate clean after repair");
+
+// Validation applies to incoming fields only, so legacy statuses stay editable.
+writeFileSync(path.join(td, "1e9ac701.md"), JSON.stringify({ id: "1e9ac701", title: "Legacy", tags: [], status: "in-progress", created_at: "2026-01-01T00:00:00.000Z" }, null, 2) + "\n");
+const legacy = await updateTodo(td, "1e9ac701", { title: "Legacy renamed" }, { session: "test-session" });
+assert(!("error" in legacy) && legacy.status === "in-progress" && legacy.title === "Legacy renamed", "a title-only update keeps a legacy status");
+const legacyBad = await updateTodo(td, "1e9ac701", { status: "in-progress" }, { session: "test-session" });
+assert("error" in legacyBad && legacyBad.error.includes("Invalid status"), "writing a non-standard status is still rejected");
+unlinkSync(path.join(td, "1e9ac701.md"));
+
+// Non-todo markdown files in the todos directory are ignored and never rewritten.
+const readmePath = path.join(td, "README.md");
+const readmeText = "# Project backlog notes\n\nHuman documentation, not a todo.\n";
+const upperHexPath = path.join(td, "FEEDFACE.md");
+writeFileSync(readmePath, readmeText);
+writeFileSync(upperHexPath, readmeText);
+const listedWithReadme = await run({ action: "list-all" });
+assert(
+  !listedWithReadme.details.todos.some((todo) => todo.id === "README" || todo.id === "FEEDFACE"),
+  "list ignores non-todo and non-canonical-case markdown files",
+);
+const validatedWithReadme = await run({ action: "validate", repair: true });
+assert(
+  validatedWithReadme.details.issues === 0 && readFileSync(readmePath, "utf8") === readmeText,
+  "validate --repair ignores and preserves non-todo markdown files",
+);
+unlinkSync(readmePath);
+unlinkSync(upperHexPath);
+
+const readmeOnlyDir = mkdtempSync(path.join(tmpdir(), "pi-todos-readme-only-"));
+mkdirSync(path.join(readmeOnlyDir, ".pi", "todos"), { recursive: true });
+writeFileSync(path.join(readmeOnlyDir, ".pi", "todos", "README.md"), readmeText);
+const savedPathEnv = process.env.PI_TODO_PATH;
+delete process.env.PI_TODO_PATH;
+try {
+  const beforeStart = ext.handlers.get("before_agent_start") ?? [];
+  assert(beforeStart.length > 0, "before_agent_start handler is registered");
+  const promptGuidelines = [];
+  for (const fn of beforeStart) {
+    fn({ systemPromptOptions: { promptGuidelines } }, { cwd: readmeOnlyDir });
+  }
+  assert(promptGuidelines.length === 0, "before_agent_start ignores directories containing only README.md");
+  writeFileSync(path.join(readmeOnlyDir, ".pi", "todos", "a1b2c3d4.md"), '{"id":"a1b2c3d4","title":"Real","status":"open","tags":[]}\n');
+  for (const fn of beforeStart) {
+    fn({ systemPromptOptions: { promptGuidelines } }, { cwd: readmeOnlyDir });
+  }
+  assert(promptGuidelines.length === 1, "before_agent_start adds guideline once a real todo file exists");
+} finally {
+  if (savedPathEnv !== undefined) process.env.PI_TODO_PATH = savedPathEnv;
+  rmSync(readmeOnlyDir, { recursive: true, force: true });
+}
 // A stale-lock confirmation must not remove a replacement lock.
 const raceId = "cafefeed";
 const raceLock = path.join(td, `${raceId}.lock`);
@@ -329,10 +379,10 @@ const claimedTodo = await run({ action: "get", id: cliId });
 assert(claimedTodo.details.todo.assigned_to_session?.startsWith("cli:"), "Pi sees the CLI claim");
 const blockedUpdate = await run({ action: "update", id: cliId, title: "stolen" });
 assert(blockedUpdate.details.error?.includes("assigned to session"), "the CLI claim blocks another session's update");
-const forcedUpdate = standalone("update", cliId, "--title", "CLI renamed", "--status", "in-progress", "--force");
+const forcedUpdate = standalone("update", cliId, "--title", "CLI renamed", "--status", "in_progress", "--force");
 assert(forcedUpdate.status === 0, `CLI update with --force: ${forcedUpdate.stderr}`);
 const renamed = await run({ action: "get", id: cliId });
-assert(renamed.details.todo.title === "CLI renamed" && renamed.details.todo.status === "in-progress", "CLI update wrote title and status");
+assert(renamed.details.todo.title === "CLI renamed" && renamed.details.todo.status === "in_progress", "CLI update wrote title and status");
 assert(standalone("release", cliId).status === 0, "CLI release drops its own claim without --force");
 assert((await run({ action: "get", id: cliId })).details.todo.assigned_to_session === undefined, "release cleared the assignment");
 await run({ action: "claim", id: cliId });
@@ -342,11 +392,34 @@ assert(standalone("release", cliId, "--force").status === 0, "CLI release --forc
 assert(standalone("append", cliId, "CLI notes").status === 0, "CLI append writes notes");
 assert((await run({ action: "get", id: cliId })).details.todo.body.includes("CLI notes"), "Pi reads notes the CLI appended");
 
+// The store, not each surface, enforces field and claim rules.
+const badStatus = standalone("add", "Bad CLI status", "--status", "finished");
+assert(badStatus.status !== 0 && badStatus.stderr.includes("Invalid status"), "CLI add rejects an unknown status");
+const badDue = standalone("add", "Bad CLI due", "--due", "tomorrow");
+assert(badDue.status !== 0 && badDue.stderr.includes("Invalid due date"), "CLI add rejects an invalid due date");
+const badUpdate = standalone("update", cliId, "--status", "finished");
+assert(badUpdate.status !== 0 && badUpdate.stderr.includes("Invalid status"), "CLI update rejects an unknown status");
+await run({ action: "claim", id: cliId });
+const foreignDone = standalone("done", cliId);
+assert(foreignDone.status !== 0 && /assigned to session/.test(foreignDone.stderr), "CLI done refuses another session's claim");
+const forcedDone = standalone("done", cliId, "--force");
+assert(forcedDone.status === 0, `CLI done --force closes a claimed todo: ${forcedDone.stderr}`);
+const forcedClosed = (await run({ action: "get", id: cliId })).details.todo;
+assert(forcedClosed.status === "closed" && forcedClosed.assigned_to_session === undefined, "forced done closes and clears the claim");
+await run({ action: "update", id: cliId, status: "open" });
+
 const limited = standalone("list", "--limit", "1", "--json");
 assert(limited.status === 0 && JSON.parse(limited.stdout).length === 1, "CLI list --limit caps the result");
 assert(standalone("list", "--status", "closed", "--json").status === 0, "CLI list --status closed is accepted");
 const unknownFlag = standalone("list", "--bogus");
 assert(unknownFlag.status !== 0 && unknownFlag.stderr.includes("unknown flag"), "CLI rejects an unknown flag");
+const unknownEqualsFlag = standalone("list", "--bogus=1");
+assert(unknownEqualsFlag.status !== 0 && unknownEqualsFlag.stderr.includes("unknown flag"), "CLI rejects an unknown --flag=value");
+const boolEqualsFlag = standalone("list", "--all=false");
+assert(boolEqualsFlag.status !== 0 && boolEqualsFlag.stderr.includes("does not take a value"), "CLI rejects a value on a boolean flag");
+const emptyEqualsFlag = standalone("list", "--=1");
+assert(emptyEqualsFlag.status !== 0 && emptyEqualsFlag.stderr.includes("unknown flag"), "CLI rejects an empty --=value flag");
+assert(standalone("list", "--status=closed", "--json").status === 0, "CLI accepts --value-flag=value");
 const missingTitle = standalone("add");
 assert(missingTitle.status !== 0 && /needs a title/.test(missingTitle.stderr), "CLI add without a title explains itself");
 
@@ -577,8 +650,11 @@ await gitTest("GC is off by default for indexed todos, but explicit settings win
   await startIn(cwd);
   check(existsSync(file), "indexed backlog keeps old closed todos by default");
   writeFileSync(path.join(dir, "settings.json"), '{"gc":true}');
+  const gcReadme = path.join(dir, "README.md");
+  writeFileSync(gcReadme, oldClosed);
   await startIn(cwd);
   check(!existsSync(file) && existsSync(path.join(dir, ".trash", "deadbeef.md")), "explicit gc:true still moves old closed todos to trash");
+  check(existsSync(gcReadme) && !existsSync(path.join(dir, ".trash", "README.md")), "GC ignores non-todo markdown files");
 });
 if (gitFailures) process.exit(1);
 

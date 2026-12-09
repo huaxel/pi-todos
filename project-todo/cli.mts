@@ -36,7 +36,7 @@ const usage = `Usage: project-todo <command> [args] [flags]
   append TODO-ID "text" [--force]
   claim TODO-ID [--force]
   release TODO-ID [--force]
-  done TODO-ID           Close a task
+  done TODO-ID [--force]  Close a task
   delete TODO-ID [--force]
   validate [--repair]
   view                   Show a live, read-only RexPad checklist (q closes it)
@@ -69,7 +69,11 @@ function parse(argv: string[]): Parsed {
 		const body = token.slice(2);
 		const equals = body.indexOf("=");
 		if (equals !== -1) {
-			add(body.slice(0, equals), body.slice(equals + 1));
+			const name = body.slice(0, equals);
+			const value = body.slice(equals + 1);
+			if (BOOL_FLAGS.has(name)) throw new Error(`--${name} does not take a value\n\n${usage}`);
+			if (!VALUE_FLAGS.has(name)) throw new Error(`unknown flag --${name}\n\n${usage}`);
+			add(name, value);
 			continue;
 		}
 		if (BOOL_FLAGS.has(body)) {
@@ -260,7 +264,7 @@ async function main([command, ...rest]: string[]) {
 		}
 		case "done": {
 			const id = checkedId(args[0]);
-			unwrap(await updateTodoStatus(dir, id, "closed", owner()));
+			unwrap(await updateTodoStatus(dir, id, "closed", owner(), parsed.has("force")));
 			console.log(`${formatTodoId(id)} closed`);
 			return;
 		}

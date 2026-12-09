@@ -60,7 +60,9 @@ import {
 	formatTodoId,
 	normalizeTodoId,
 	validateTodoId,
+	todoIdFromFilename,
 	isTodoClosed,
+	validateTodoFields,
 	getTodosDir,
 	getTodoGitWarning,
 	readTodoSettings,
@@ -644,9 +646,9 @@ async function garbageCollectTodos(
 	const cutoff = Date.now() - settings.gcDays * 24 * 60 * 60 * 1000;
 	await Promise.all(
 		entries
-			.filter((entry) => entry.endsWith(".md"))
-			.map(async (entry) => {
-				const id = entry.slice(0, -3);
+			.map((entry) => ({ entry, id: todoIdFromFilename(entry) }))
+			.filter((item): item is { entry: string; id: string } => item.id !== null)
+			.map(async ({ entry, id }) => {
 				const filePath = path.join(todosDir, entry);
 				let release: (() => Promise<void>) | null = null;
 				try {
@@ -684,22 +686,6 @@ async function garbageCollectTodos(
 			}),
 	);
 	return moveFailures;
-}
-
-function validateTodoFields(params: { status?: string; due?: string }): string | null {
-	if (params.status !== undefined && !["open", "in_progress", "blocked", "closed", "done"].includes(params.status.trim().toLowerCase())) {
-		return `Invalid status: ${params.status}. Use open, in_progress, blocked, closed, or done.`;
-	}
-	if (params.due) {
-		const dateMatch = /^(\d{4}-\d{2}-\d{2})(?:$|T)/.exec(params.due);
-		const parsed = Date.parse(params.due);
-		const calendarDate = dateMatch ? new Date(`${dateMatch[1]}T00:00:00.000Z`) : null;
-		const calendarDateValid = Boolean(calendarDate && Number.isFinite(calendarDate.getTime()) && calendarDate.toISOString().slice(0, 10) === dateMatch?.[1]);
-		if (!dateMatch || !Number.isFinite(parsed) || !calendarDateValid) {
-			return `Invalid due date: ${params.due}. Use ISO date or datetime.`;
-		}
-	}
-	return null;
 }
 
 function getTodoTitle(todo: TodoFrontMatter): string {
@@ -887,7 +873,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 		}
 		let hasTodos = false;
 		try {
-			hasTodos = readdirSync(todosDir).some((e) => e.endsWith(".md"));
+			hasTodos = readdirSync(todosDir).some((e) => todoIdFromFilename(e) !== null);
 		} catch {
 			return;
 		}
@@ -1428,7 +1414,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 					}
 
 					const nextStatus = action === "close" ? "closed" : "open";
-					const result = await updateTodoStatus(todosDir, record.id, nextStatus, lockOwner(ctx));
+					const result = await updateTodoStatus(todosDir, record.id, nextStatus, lockOwner(ctx), true);
 					if ("error" in result) {
 						ctx.ui.notify(result.error, "error");
 						return "stay";

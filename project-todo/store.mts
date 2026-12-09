@@ -11,12 +11,14 @@ const TODO_PATH_ENV = "PI_TODO_PATH";
 const TODO_SETTINGS_NAME = "settings.json";
 const TODO_ID_PREFIX = "TODO-";
 const TODO_ID_PATTERN = /^[a-f0-9]{8}$/i;
+const TODO_FILENAME_ID_PATTERN = /^[a-f0-9]{8}$/;
 const DEFAULT_GC_DAYS = 7;
 const PROJECT_IGNORE_RULES = ["!/.pi/", "/.pi/*", "!/.pi/todos/"];
 const LOCAL_IGNORE_RULES = ["*.lock", TODO_SETTINGS_NAME, ".trash/"];
 const runGit = promisify(execFile);
 const LOCK_TTL_MS = 30 * 60 * 1000;
 const MIN_LOCK_TTL_MS = 5 * 1000;
+export const TODO_STATUSES = ["open", "in_progress", "blocked", "closed", "done"] as const;
 
 export interface TodoFrontMatter {
 	id: string;
@@ -74,8 +76,30 @@ export function displayTodoId(id: string): string {
 	return formatTodoId(normalizeTodoId(id));
 }
 
+export function todoIdFromFilename(entry: string): string | null {
+	if (!entry.endsWith(".md")) return null;
+	const id = entry.slice(0, -3);
+	return TODO_FILENAME_ID_PATTERN.test(id) ? id : null;
+}
+
 export function isTodoClosed(status: string): boolean {
 	return ["closed", "done"].includes(status.trim().toLowerCase());
+}
+
+export function validateTodoFields(params: { status?: string; due?: string }): string | null {
+	if (params.status !== undefined && !(TODO_STATUSES as readonly string[]).includes(params.status.trim().toLowerCase())) {
+		return `Invalid status: ${params.status}. Use open, in_progress, blocked, closed, or done.`;
+	}
+	if (params.due) {
+		const dateMatch = /^(\d{4}-\d{2}-\d{2})(?:$|T)/.exec(params.due);
+		const parsed = Date.parse(params.due);
+		const calendarDate = dateMatch ? new Date(`${dateMatch[1]}T00:00:00.000Z`) : null;
+		const calendarDateValid = Boolean(calendarDate && Number.isFinite(calendarDate.getTime()) && calendarDate.toISOString().slice(0, 10) === dateMatch?.[1]);
+		if (!dateMatch || !Number.isFinite(parsed) || !calendarDateValid) {
+			return `Invalid due date: ${params.due}. Use ISO date or datetime.`;
+		}
+	}
+	return null;
 }
 
 /** Posts routing metadata only; the body is never part of a notice. */
@@ -612,8 +636,8 @@ export async function listTodos(todosDir: string): Promise<TodoFrontMatter[]> {
 
 	const todos: TodoFrontMatter[] = [];
 	for (const entry of entries) {
-		if (!entry.endsWith(".md")) continue;
-		const id = entry.slice(0, -3);
+		const id = todoIdFromFilename(entry);
+		if (!id) continue;
 		const filePath = path.join(todosDir, entry);
 		try {
 			const content = await fs.readFile(filePath, "utf8");
@@ -655,39 +679,15 @@ export async function appendTodoBody(filePath: string, todo: TodoRecord, text: s
 	return todo;
 }
 
+/** Status-only update; same validation and claim guard as `updateTodo`. */
 export async function updateTodoStatus(
 	todosDir: string,
 	id: string,
 	status: string,
 	owner: TodoLockOwner,
-	stealStale = false,
+	force = false,
 ): Promise<TodoRecord | { error: string }> {
-	const validated = validateTodoId(id);
-	if ("error" in validated) {
-		return { error: validated.error };
-	}
-	const normalizedId = validated.id;
-	const filePath = getTodoPath(todosDir, normalizedId);
-	if (!existsSync(filePath)) {
-		return { error: `Todo ${displayTodoId(id)} not found` };
-	}
-
-	const result = await withTodoLock(todosDir, normalizedId, owner, async () => {
-		const existing = ensureTodoExists(filePath, normalizedId);
-		if (!existing) return { error: `Todo ${displayTodoId(id)} not found` } as const;
-		const wasClosed = isTodoClosed(existing.status);
-		existing.status = status;
-		clearAssignmentIfClosed(existing);
-		await writeTodoFile(filePath, existing);
-		if (!wasClosed && isTodoClosed(existing.status)) notifyBoard("closed", existing);
-		return existing;
-	}, stealStale);
-
-	if (typeof result === "object" && "error" in result) {
-		return { error: result.error };
-	}
-
-	return result;
+	return updateTodo(todosDir, id, { status }, owner, force);
 }
 
 export interface TodoLockOwner {
@@ -700,6 +700,8 @@ export async function createTodo(
 	input: Pick<TodoRecord, "title"> & Partial<Pick<TodoRecord, "status" | "tags" | "body" | "due">>,
 	owner: TodoLockOwner = {},
 ): Promise<TodoRecord | { error: string }> {
+	const fieldError = validateTodoFields(input);
+	if (fieldError) return { error: fieldError };
 	await ensureTodosDir(todosDir, { expose: true });
 	for (let attempt = 0; attempt < 10; attempt += 1) {
 		const id = generateTodoId(todosDir);
@@ -909,8 +911,9 @@ export async function validateTodos(
 	const issues: Array<{ id: string; problem: string }> = [];
 	let repaired = 0;
 
-	for (const entry of entries.filter((e) => e.endsWith(".md"))) {
-		const id = entry.slice(0, -3);
+	for (const entry of entries) {
+		const id = todoIdFromFilename(entry);
+		if (!id) continue;
 		const filePath = path.join(todosDir, entry);
 		const content = await fs.readFile(filePath, "utf8").catch(() => null);
 		if (content === null) {
@@ -1009,6 +1012,8 @@ export async function updateTodo(
 	if ("error" in validated) {
 		return { error: validated.error };
 	}
+	const fieldError = validateTodoFields(patch);
+	if (fieldError) return { error: fieldError };
 	const normalizedId = validated.id;
 	const displayId = displayTodoId(normalizedId);
 	const filePath = getTodoPath(todosDir, normalizedId);
