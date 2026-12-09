@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- Opt-in Vercel Board notifications for claim, release, and close events across the CLI, the `todo` tool, and `/todos`. Set `PI_BOARD_CHANNEL` to enable them. Posts include the todo title and status, but never the body.
 
 ### Fixed
 
