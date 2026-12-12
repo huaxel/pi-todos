@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-12
 
 ### Changed
 
@@ -12,7 +12,7 @@
 
 - Vercel Board notifications (`PI_BOARD_CHANNEL`, `PI_BOARD_PROFILE`, `PI_BOARD_BIN`). The todo files stay the only coordination layer.
 - `project-todo view`, which needed RexPad at `~/.local/bin/rexpad`. Use `project-todo list` instead.
-- The `lockTtlMs` setting. Locks now always go stale after 30 minutes.
+- The `lockTtlMs` setting. Locks now always go stale after 30 minutes; a `settings.json` that still sets it keeps the key with no effect.
 - `updateTodoStatus` and `ensureTodoExists` are gone from the store API. Use `updateTodo(dir, id, { status })` and `getTodo(dir, id)` instead.
 - Ignore rules that older versions wrote more than once are no longer collapsed. The duplicates do nothing, and new writes never create them.
 

@@ -1,6 +1,6 @@
 {
   "name": "@juanbenjumea/pi-todos",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A shared, file-backed project backlog for Pi",
   "type": "module",
   "license": "MIT",
