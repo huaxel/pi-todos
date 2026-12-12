@@ -4,6 +4,10 @@
  * `project-todo` CLI. Each file starts with a JSON front-matter object
  * ({ id, title, tags, status, created_at, assigned_to_session, updated_at, due })
  * followed by an optional markdown body. All rules live in `project-todo/store.mts`.
+ *
+ * Storage settings in `<todo-dir>/settings.json`: `gc` (default: off when the
+ * backlog has files in the Git index) and `gcDays` (default 7). Locks go stale
+ * after 30 minutes.
  */
 import { DynamicBorder, copyToClipboard, getMarkdownTheme, keyHint, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";

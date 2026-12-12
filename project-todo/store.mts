@@ -237,7 +237,7 @@ export function serializeTodo(todo: TodoRecord): string {
 
 /** Write via a temp file and rename, so readers never see a partial file. */
 async function writeAtomic(file: string, content: string): Promise<void> {
-	// The `.lock` suffix keeps the temp file under the backlog's `*.lock` ignore rule.
+	// The `.lock` suffix puts a backlog temp file under the backlog's `*.lock` rule.
 	const temp = `${file}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp.lock`;
 	try {
 		await fs.writeFile(temp, content, { encoding: "utf8", flag: "wx" });
@@ -514,8 +514,10 @@ function assignedError(todo: TodoRecord, hint = "Use force to override."): { err
 
 /**
  * Validate the id, lock the todo, re-read it under the lock, and hand it to
- * `fn`. Every write goes through here so the rules live in one place. `force`
- * overrides another session's claim and also steals a stale lock.
+ * `fn`. Every update to an existing todo goes through here, so the claim and
+ * close rules live in one place; `createTodo`, the validate repair, and the
+ * garbage collector write their own files. `force` overrides another session's
+ * claim and also steals a stale lock.
  */
 async function mutateTodo(
 	todosDir: string,
