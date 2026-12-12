@@ -36,7 +36,7 @@ node project-todo/cli.mts add "Write the tests"
 
 `npm run build` regenerates `dist/`, and `prepack` runs it, so the published tarball carries it while a git checkout does not. That build is the only CLI route that works under `node_modules`, where Node refuses to strip types (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`); a checkout keeps running the `.mts` sources instead, so a git install needs no toolchain. Inside Pi, the `todo` tool and `/todos` work with either install route.
 
-The CLI exposes the same verbs as the `todo` tool: `list` (`--all`, `--json`, `--status`, `--tag`, `--query`, `--limit`), `show`, `add`, `update`, `append`, `claim`, `release`, `done`, `delete`, `validate` (`--repair`), and `view`. Search is one implementation in the store, ported from `pi-tui` (MIT) so the CLI can rank matches the way the TUI does without depending on a terminal package; a test compares the two on generated queries. `claim` records `$PI_TODO_SESSION`, else `cli:<user>@<host>`, so one invocation can release what another claimed while an agent's claim still needs `--force`. `done` follows the same rule, and the store rejects statuses other than `open`, `in_progress`, `blocked`, `closed`, and `done`, and due dates that are not ISO calendar dates, whichever surface writes them. `validate` exits non-zero when it reports issues and `--repair` resolves them, so it can gate a script.
+The CLI exposes the same verbs as the `todo` tool: `list` (`--all`, `--json`, `--status`, `--tag`, `--query`, `--limit`), `show`, `add`, `update`, `append`, `claim`, `release`, `done`, `delete`, and `validate` (`--repair`). Search is one implementation in the store, ported from `pi-tui` (MIT) so the CLI can rank matches the way the TUI does without depending on a terminal package; a test compares the two on generated queries. `claim` records `$PI_TODO_SESSION`, else `cli:<user>@<host>`, so one invocation can release what another claimed while an agent's claim still needs `--force`. `done` follows the same rule, and the store rejects statuses other than `open`, `in_progress`, `blocked`, `closed`, and `done`, and due dates that are not ISO calendar dates, whichever surface writes them. `validate` exits non-zero when it reports issues and `--repair` resolves them, so it can gate a script.
 
 On dotfiles-managed hosts, Home Manager exposes that CLI as `project-todo` and points it at Pi's managed Git checkout. Run `pi update --extensions` to populate the checkout; no separate development clone is needed.
 
@@ -48,18 +48,6 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 - The backlog's own `.gitignore` excludes `*.lock`, `settings.json`, and `.trash/`. Ignore rules do not untrack files you already added.
 - List and validate warn if Git ignores the backlog, which happens when other rules defeat the exception. A custom `PI_TODO_PATH` keeps its own project ignore rules.
 - With files from the backlog in the Git index, automatic cleanup defaults to off. Otherwise it moves todos that have been closed and untouched for seven days to `.trash/` on Pi startup. An explicit `gc` in the backlog's `settings.json` overrides the default.
-
-## Optional Vercel Board sync
-
-The todo files remain the source of truth. If you also want lifecycle events (claim, release, close) posted to a [Vercel Board](https://vercel.com/docs/board) as a coordination/notification layer, set:
-
-```sh
-PI_BOARD_CHANNEL=general   # channel to post to (required to enable)
-PI_BOARD_PROFILE=pi        # agent profile name for --as (default: pi)
-PI_BOARD_BIN=vercel        # vercel CLI binary (default: vercel)
-```
-
-Only metadata is posted (`[TODO-xxxxxxxx] <event> (status=...) <title>`, labeled `todo=<id>`, with `--no-sync`); todo bodies never leave the repo. The store emits the events, so the `todo` tool, `/todos`, and the `project-todo` CLI all post the same way, and each transition posts once even when surfaces race. Notifications are best-effort and never block: the post is detached, so a missing CLI, a logged-out state, or a slow board leaves the todo operation complete and immediate.
 
 ## Verify
 

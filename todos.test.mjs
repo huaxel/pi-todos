@@ -3,16 +3,13 @@ import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, updateTodo, updateTodoStatus } from "./project-todo/store.mts";
-import { boardNotify } from "./project-todo/board-sync.mts";
+import { acquireLock, updateTodo } from "./project-todo/store.mts";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(tmpdir(), "todos-test-"));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
 delete process.env.PI_TODO_PATH;
-delete process.env.PI_BOARD_CHANNEL;
-delete process.env.PI_BOARD_BIN;
 const loader = new DefaultResourceLoader({
   cwd: tmp, agentDir: path.join(tmp, "agent"),
   settingsManager: SettingsManager.inMemory({ packages: [packageDir] }),
@@ -135,104 +132,17 @@ assert(dueSoonFirst, "open todos sort by due asc (dated before undated)");
 r = await run({ action: "get", id: c2.details.todo.id });
 assert(r.details.todo.due === "2026-08-01", "due persisted in front matter");
 
-// --- board notifications: the store emits them, so every surface shares one path ---
-const boardLog = path.join(tmp, "board-post.log");
-const posts = () => (existsSync(boardLog) ? readFileSync(boardLog, "utf8").trim().split("\n").filter(Boolean) : []);
-const waitForPosts = async (count, ms = 5000) => {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline && posts().length < count) await new Promise((resolve) => setTimeout(resolve, 20));
-  return posts();
-};
-
-const quietTodo = (await run({ action: "create", title: "Quiet close" })).details.todo;
-process.env.PI_BOARD_CHANNEL = "general";
-process.env.PI_BOARD_BIN = path.join(tmp, "no-such-vercel-binary");
-const quiet = await run({ action: "update", id: quietTodo.id, status: "closed" });
-assert(quiet.details.todo?.status === "closed", "a missing or logged-out board CLI cannot fail the todo operation");
-
-if (process.platform !== "win32") {
-  const fakeBoard = path.join(tmp, "fake-vercel");
-  writeFileSync(fakeBoard, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(boardLog)}\n`, { mode: 0o755 });
-  process.env.PI_BOARD_BIN = fakeBoard;
-  const count = () => posts().length;
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
-  const noticesFor = (id, from) => posts().slice(from).filter((line) => line.includes(`TODO-${id}`));
-
-  boardNotify("closed", {
-    id: "1a2b3c4d",
-    displayId: "TODO-1a2b3c4d",
-    status: "closed",
-    title: "Notify me",
-  });
-  await waitForPosts(1);
-  const [direct] = posts();
-  assert(
-    direct.includes("board post general [TODO-1a2b3c4d] closed (status=closed) Notify me") &&
-      direct.includes("--label todo=1a2b3c4d") && direct.includes("--no-sync") && direct.includes("--as pi"),
-    "the board post carries the documented text, channel, label, and flags",
-  );
-
-  // Each real transition posts once, through the tool, and carries no body.
-  const boardTodo = (await run({ action: "create", title: "Notify me", body: "secret body" })).details.todo;
-  const boardStart = count();
-  await run({ action: "claim", id: boardTodo.id });
-  await waitForPosts(boardStart + 1);
-  await run({ action: "release", id: boardTodo.id });
-  await waitForPosts(boardStart + 2);
-  await run({ action: "update", id: boardTodo.id, status: "closed" });
-  await waitForPosts(boardStart + 3);
-  const lifecycle = noticesFor(boardTodo.id, boardStart);
-  assert(
-    lifecycle.length === 3 && lifecycle[0].includes(" claimed ") && lifecycle[1].includes(" released ") && lifecycle[2].includes(" closed "),
-    "claim, release, and close each post once through the tool",
-  );
-  assert(lifecycle.join("\n").includes("Notify me") && !lifecycle.join("\n").includes("secret body"), "notices carry the title but never the body");
-
-  // A call that changes nothing must post nothing, whichever surface makes it.
-  const noopTodo = (await run({ action: "create", title: "No-op transitions" })).details.todo;
-  const noopStart = count();
-  await run({ action: "claim", id: noopTodo.id });
-  await waitForPosts(noopStart + 1);
-  await run({ action: "claim", id: noopTodo.id });
-  await run({ action: "update", id: noopTodo.id, title: "Renamed, not reassigned" });
-  await run({ action: "release", id: noopTodo.id });
-  await waitForPosts(noopStart + 2);
-  await run({ action: "release", id: noopTodo.id });
-  await run({ action: "update", id: noopTodo.id, status: "closed" });
-  await waitForPosts(noopStart + 3);
-  await updateTodoStatus(td, noopTodo.id, "closed", { session: "test-session" });
-  await settle();
-  const noopNotices = noticesFor(noopTodo.id, noopStart);
-  assert(
-    noopNotices.length === 3 && noopNotices[0].includes(" claimed ") && noopNotices[1].includes(" released ") && noopNotices[2].includes(" closed "),
-    "a repeat claim, a repeat release, and a re-close each post nothing",
-  );
-
-  // Two closers reaching the same todo: the lock admits one, and the loser's
-  // retry sees a closed todo, so the pair still posts a single close.
-  const raceTodo = (await run({ action: "create", title: "Racing close" })).details.todo;
-  const raceStart = count();
-  const outcomes = await Promise.all([
-    updateTodo(td, raceTodo.id, { status: "closed" }, { session: "test-session" }, true),
-    updateTodoStatus(td, raceTodo.id, "closed", { session: "test-session" }, true),
-  ]);
-  const winner = outcomes.find((outcome) => !("error" in outcome));
-  assert(winner && outcomes.filter((outcome) => "error" in outcome).length <= 1, "the lock admits one of two simultaneous closers");
-  if (outcomes.some((outcome) => "error" in outcome)) {
-    await updateTodo(td, raceTodo.id, { status: "closed" }, { session: "test-session" });
-  }
-  await waitForPosts(raceStart + 1);
-  await settle();
-  assert(noticesFor(raceTodo.id, raceStart).length === 1, "a closer that loses the lock and retries does not post twice");
-
-  const lateTodo = (await run({ action: "create", title: "Late claim" })).details.todo;
-  const lateStart = count();
-  await run({ action: "claim", id: lateTodo.id });
-  await waitForPosts(lateStart + 1);
-  assert(noticesFor(lateTodo.id, lateStart)[0].includes(" claimed "), "a later claim still posts after an earlier board failure");
-}
-delete process.env.PI_BOARD_CHANNEL;
-delete process.env.PI_BOARD_BIN;
+// Two closers reaching one todo: the lock admits one at a time, nobody is
+// silently skipped, and the todo ends closed with no lock left behind.
+const raceTodo = (await run({ action: "create", title: "Racing close" })).details.todo;
+const closers = await Promise.all([0, 1].map(() => updateTodo(td, raceTodo.id, { status: "closed" }, { session: "test-session" }, true)));
+assert(closers.some((outcome) => !("error" in outcome)), "one of two simultaneous closers wins");
+assert(closers.every((outcome) => !("error" in outcome) || /locked/.test(outcome.error)), "a losing closer is told the todo is locked");
+assert((await run({ action: "get", id: raceTodo.id })).details.todo.status === "closed", "the raced todo ends closed");
+assert(!readdirSync(td).some((f) => f.endsWith(".lock")), "no lock survives the race");
+r = await run({ action: "list", status: " " });
+assert(r.details.todos.every((todo) => todo.status !== "closed"), "a blank status filter still hides closed todos from list");
+await run({ action: "delete", id: raceTodo.id });
 
 // --- validate + repair ---
 const good = await run({ action: "create", title: "Healthy" });
@@ -312,18 +222,6 @@ assert(typeof raceResult === "object" && raceResult.error, "stale takeover rejec
 assert(JSON.parse(readFileSync(raceLock, "utf8")).token === "replacement", "changed lock survives stale takeover");
 unlinkSync(raceLock);
 
-// --- configurable lock TTL ---
-writeFileSync(path.join(td, "settings.json"), JSON.stringify({ gc: true, gcDays: 7, lockTtlMs: 5000 }));
-const ttlTodo = await run({ action: "create", title: "TTL test" });
-const ttlId = ttlTodo.details.todo.id;
-const ttlLock = path.join(td, ttlId + ".lock");
-const ttlOld = Date.now() - 20 * 1000;
-writeFileSync(ttlLock, JSON.stringify({ id: ttlId, pid: 1, session: "x", created_at: new Date(ttlOld).toISOString() }));
-utimesSync(ttlLock, new Date(ttlOld), new Date(ttlOld));
-r = await run({ action: "update", id: ttlId, title: "steal via short ttl", force: true });
-assert(!r.details.error, "lockTtlMs from settings applies (20s old lock stale with 5s TTL)");
-await run({ action: "delete", id: ttlId });
-
 // cleanup extra todos
 await run({ action: "delete", id: c1.details.todo.id });
 await run({ action: "delete", id: c2.details.todo.id });
@@ -351,15 +249,6 @@ r = await run({ action: "get", id: externalId });
 assert(r.details.todo?.status === "closed", "Pi sees the CLI status update");
 const visible = standalone("list", "--json");
 assert(visible.status === 0 && !JSON.parse(visible.stdout).some(todo => todo.id === r.details.todo.id), "CLI list hides closed todos");
-const noRexpad = mkdtempSync(path.join(tmpdir(), "todos-norexpad-"));
-const viewMissing = spawnSync(process.execPath, [cli, "view"], {
-  cwd: tmp, encoding: "utf8",
-  // homedir() reads USERPROFILE on Windows and HOME elsewhere.
-  env: { ...process.env, PI_TODO_PATH: td, HOME: noRexpad, USERPROFILE: noRexpad },
-});
-rmSync(noRexpad, { recursive: true, force: true });
-assert(viewMissing.status === 1, "view fails when rexpad is absent");
-assert(/rexpad/.test(viewMissing.stderr) && /project-todo list/.test(viewMissing.stderr), "view names the missing rexpad and a fallback");
 
 const all = standalone("list", "--all", "--json");
 assert(all.status === 0 && JSON.parse(all.stdout).some(todo => todo.id === r.details.todo.id), "CLI can list closed todos explicitly");

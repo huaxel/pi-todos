@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Simplified the store and the extension: every write goes through one locked read-modify-write path, and the extension no longer re-checks what the store already validates. Together with the removals below, the extension, store, and CLI shrink from about 3,130 lines to 1,820.
+- The `todo` tool's `list` action now handles `status` the same way as `project-todo list`: an exact status such as `done` or `blocked` returns those todos. Before, `list` dropped closed statuses even when you asked for them.
+- The `/todos` delete confirmation now says the todo moves to `.trash`. It used to say the deletion could not be undone.
+
+### Removed
+
+- Vercel Board notifications (`PI_BOARD_CHANNEL`, `PI_BOARD_PROFILE`, `PI_BOARD_BIN`). The todo files stay the only coordination layer.
+- `project-todo view`, which needed RexPad at `~/.local/bin/rexpad`. Use `project-todo list` instead.
+- The `lockTtlMs` setting. Locks now always go stale after 30 minutes.
+- `updateTodoStatus` and `ensureTodoExists` are gone from the store API. Use `updateTodo(dir, id, { status })` and `getTodo(dir, id)` instead.
+- Ignore rules that older versions wrote more than once are no longer collapsed. The duplicates do nothing, and new writes never create them.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

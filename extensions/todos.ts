@@ -1,42 +1,17 @@
 /**
- * This extension stores todo items as files under <todo-dir> (defaults to .pi/todos,
- * or the path in PI_TODO_PATH).  Each todo is a standalone markdown file named
- * <id>.md and an optional <id>.lock file is used while a session is editing it.
- *
- * File format in .pi/todos:
- * - The file starts with a JSON object (not YAML) containing the front matter:
- *   { id, title, tags, status, created_at, assigned_to_session }
- * - After the JSON block comes optional markdown body text separated by a blank line.
- * - Example:
- *   {
- *     "id": "deadbeef",
- *     "title": "Add tests",
- *     "tags": ["qa"],
- *     "status": "open",
- *     "created_at": "2026-01-25T17:00:00.000Z",
- *     "assigned_to_session": "session.json"
- *   }
- *
- *   Notes about the work go here.
- *
- * Todo storage settings are kept in <todo-dir>/settings.json.
- * Defaults:
- * {
- *   "gc": true,   // false by default if the backlog has files in the Git index
- *   "gcDays": 7,  // age threshold for GC (days since last update)
- *   "lockTtlMs": 1800000  // optional lock TTL override (default 30 min)
- * }
- *
- * Use `/todos` to bring up the visual todo manager or just let the LLM use them
- * naturally.
+ * A file-backed project backlog: one `<id>.md` per todo under `.pi/todos` (or
+ * `$PI_TODO_PATH`), shared by the `todo` tool, the `/todos` command, and the
+ * `project-todo` CLI. Each file starts with a JSON front-matter object
+ * ({ id, title, tags, status, created_at, assigned_to_session, updated_at, due })
+ * followed by an optional markdown body. All rules live in `project-todo/store.mts`.
  */
 import { DynamicBorder, copyToClipboard, getMarkdownTheme, keyHint, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import path from "node:path";
-import fs from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import {
+	type Component,
 	Container,
 	type Focusable,
 	Input,
@@ -44,10 +19,10 @@ import {
 	type Keybindings,
 	Markdown,
 	SelectList,
-	Spacer,
 	type SelectItem,
+	Spacer,
 	Text,
-	TUI,
+	type TUI,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -55,43 +30,75 @@ import {
 
 import {
 	type TodoFrontMatter,
-	type TodoRecord,
-	type TodoSettings,
-	formatTodoId,
-	normalizeTodoId,
-	validateTodoId,
-	todoIdFromFilename,
-	isTodoClosed,
-	validateTodoFields,
-	getTodosDir,
-	getTodoGitWarning,
-	readTodoSettings,
-	getTodoPath,
-	acquireLock,
-	listTodos,
-	parseFrontMatter,
-	splitFrontMatter,
-	ensureTodosDir,
-	ensureTodoExists,
-	updateTodoStatus,
-	createTodo,
-	claimTodoAssignment,
-	releaseTodoAssignment,
-	updateTodo,
-	appendTodoText,
-	deleteTodo,
-	validateTodos,
-	serializeValidateResult,
-	selectTodos,
-	searchTodos,
-	getTodoStatus,
-	splitTodosByAssignment,
 	type TodoLockOwner,
+	type TodoRecord,
+	type TodoResult,
+	appendTodoText,
+	claimTodoAssignment,
+	collectGarbage,
+	createTodo,
+	deleteTodo,
+	ensureTodosDir,
+	formatTodoId,
+	getTodo,
+	getTodoGitWarning,
+	getTodoPath,
+	getTodosDir,
+	isTodoClosed,
+	listTodos,
+	normalizeTodoId,
+	releaseTodoAssignment,
+	searchTodos,
+	selectTodos,
+	serializeValidateResult,
+	splitTodosByAssignment,
+	todoIdFromFilename,
+	updateTodo,
+	validateTodoId,
+	validateTodos,
 } from "../project-todo/store.mts";
 
-function withGitWarning(text: string, warning: string | undefined): string {
-	return warning ? `${warning}\n\n${text}` : text;
-}
+type KeybindingMatcher = { matches: (keyData: string, keybinding: keyof Keybindings) => boolean };
+
+const TODO_ACTIONS = ["list", "list-all", "get", "create", "update", "append", "delete", "claim", "release", "validate"] as const;
+
+const TodoParams = Type.Object({
+	action: StringEnum(TODO_ACTIONS),
+	id: Type.Optional(Type.String({ description: "Todo id (TODO-<hex> or raw hex filename)" })),
+	title: Type.Optional(Type.String({ description: "Short summary shown in lists" })),
+	status: Type.Optional(Type.String({ description: "Todo status" })),
+	tags: Type.Optional(Type.Array(Type.String({ description: "Todo tag" }))),
+	body: Type.Optional(Type.String({ description: "Long-form details (markdown). Update replaces; append adds." })),
+	tag: Type.Optional(Type.String({ description: "Filter list results by exact tag" })),
+	query: Type.Optional(Type.String({ description: "Filter list results by fuzzy text query (id, title, tags, status)" })),
+	limit: Type.Optional(Type.Number({ description: "Cap list results to this many todos" })),
+	due: Type.Optional(Type.String({ description: "Due date (ISO date or datetime)" })),
+	repair: Type.Optional(Type.Boolean({ description: "validate: rewrite malformed todo files (backs up originals first)" })),
+	force: Type.Optional(Type.Boolean({ description: "Override another session's assignment; also steals stale locks" })),
+});
+
+type TodoParamsType = Static<typeof TodoParams>;
+type RecordAction = "get" | "create" | "update" | "append" | "delete" | "claim" | "release";
+
+type TodoToolDetails =
+	| { action: "list" | "list-all"; todos: TodoFrontMatter[]; currentSessionId?: string; warning?: string; error?: undefined }
+	| { action: "validate"; todos: TodoFrontMatter[]; issues: number; repaired: number; warning?: string; error?: undefined }
+	| { action: RecordAction; todo: TodoRecord; error?: undefined }
+	| { action: string; error: string };
+
+const ACTION_LABELS: Partial<Record<RecordAction, string>> = {
+	create: "Created",
+	update: "Updated",
+	append: "Appended to",
+	delete: "Deleted",
+	claim: "Claimed",
+	release: "Released",
+};
+
+type TodoMenuAction = "view" | "work" | "refine" | "close" | "reopen" | "release" | "copyPath" | "copyText" | "delete";
+
+/** Identity theme, so the plain-text output shares the themed renderers. */
+const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
 
 function lockOwner(ctx: ExtensionContext): TodoLockOwner {
 	return {
@@ -100,77 +107,142 @@ function lockOwner(ctx: ExtensionContext): TodoLockOwner {
 	};
 }
 
-type KeybindingMatcher = {
-	matches: (keyData: string, keybinding: keyof Keybindings) => boolean;
-};
+function withWarning(text: string, warning: string | undefined): string {
+	return warning ? `${warning}\n\n${text}` : text;
+}
 
-const TODO_ACTIONS = [
-	"list", "list-all", "get", "create", "update", "append", "delete", "claim", "release", "validate",
-] as const;
+function todoTitle(todo: TodoFrontMatter): string {
+	return todo.title || "(untitled)";
+}
 
-type TodoAction = (typeof TODO_ACTIONS)[number];
+function workPrompt(todo: TodoFrontMatter): string {
+	return `work on todo ${formatTodoId(todo.id)} "${todoTitle(todo)}"`;
+}
 
-const TodoParams = Type.Object({
-	action: StringEnum(TODO_ACTIONS),
-	id: Type.Optional(
-		Type.String({ description: "Todo id (TODO-<hex> or raw hex filename)" }),
-	),
-	title: Type.Optional(Type.String({ description: "Short summary shown in lists" })),
-	status: Type.Optional(Type.String({ description: "Todo status" })),
-	tags: Type.Optional(Type.Array(Type.String({ description: "Todo tag" }))),
-	body: Type.Optional(
-		Type.String({ description: "Long-form details (markdown). Update replaces; append adds." }),
-	),
-	tag: Type.Optional(Type.String({ description: "Filter list results by exact tag" })),
-	query: Type.Optional(
-		Type.String({ description: "Filter list results by fuzzy text query (id, title, tags, status)" }),
-	),
-	limit: Type.Optional(Type.Number({ description: "Cap list results to this many todos" })),
-	due: Type.Optional(Type.String({ description: "Due date (ISO date or datetime)" })),
-	repair: Type.Optional(Type.Boolean({ description: "validate: rewrite malformed todo files (backs up originals first)" })),
-	force: Type.Optional(
-		Type.Boolean({ description: "Override another session's assignment; also steals stale locks" }),
-	),
-});
+function refinePrompt(todo: TodoFrontMatter): string {
+	return (
+		`let's refine task ${formatTodoId(todo.id)} "${todoTitle(todo)}": ` +
+		"Ask me for the missing details needed to refine the todo together. Do not rewrite the todo yet and do not make assumptions. " +
+		"Ask clear, concrete questions and wait for my answers before drafting any structured description.\n\n"
+	);
+}
 
-type TodoOverlayAction = "back" | "work";
+// --- rendering -------------------------------------------------------------
 
-type TodoMenuAction =
-	| "work"
-	| "refine"
-	| "close"
-	| "reopen"
-	| "release"
-	| "delete"
-	| "copyPath"
-	| "copyText"
-	| "view";
+function renderAssignment(theme: Theme, todo: TodoFrontMatter, currentSessionId?: string): string {
+	if (!todo.assigned_to_session) return "";
+	const isCurrent = todo.assigned_to_session === currentSessionId;
+	return theme.fg(isCurrent ? "success" : "dim", ` (assigned: ${todo.assigned_to_session}${isCurrent ? ", current" : ""})`);
+}
 
-type TodoToolDetails =
-	| { action: "list" | "list-all"; todos: TodoFrontMatter[]; currentSessionId?: string; warning?: string; error?: string }
-	| {
-			action: "get" | "create" | "update" | "append" | "delete" | "claim" | "release";
-			todo: TodoRecord;
-			error?: string;
-	  }
-	| { action: "validate"; todos: TodoFrontMatter[]; issues: number; repaired: number; warning?: string; error?: string };
+function renderTodoHeading(theme: Theme, todo: TodoFrontMatter, currentSessionId?: string): string {
+	const tagText = todo.tags.length ? theme.fg("dim", ` [${todo.tags.join(", ")}]`) : "";
+	const dueText = todo.due ? theme.fg("warning", ` [due ${todo.due.slice(0, 10)}]`) : "";
+	return (
+		theme.fg("accent", formatTodoId(todo.id)) +
+		" " +
+		theme.fg(isTodoClosed(todo.status) ? "dim" : "text", todoTitle(todo)) +
+		tagText +
+		dueText +
+		renderAssignment(theme, todo, currentSessionId)
+	);
+}
+
+function renderTodoList(theme: Theme, todos: TodoFrontMatter[], expanded: boolean, currentSessionId?: string): string {
+	if (!todos.length) return theme.fg("dim", "No todos");
+	const { assignedTodos, openTodos, closedTodos } = splitTodosByAssignment(todos);
+	const sections: Array<[string, TodoFrontMatter[]]> = [
+		["Assigned todos", assignedTodos],
+		["Open todos", openTodos],
+		["Closed todos", closedTodos],
+	];
+	return sections
+		.map(([label, section]) => {
+			const lines = [theme.fg("muted", `${label} (${section.length})`)];
+			if (!section.length) lines.push(theme.fg("dim", "  none"));
+			const shown = expanded ? section : section.slice(0, 3);
+			for (const todo of shown) lines.push(`  ${renderTodoHeading(theme, todo, currentSessionId)}`);
+			if (shown.length < section.length) lines.push(theme.fg("dim", `  ... ${section.length - shown.length} more`));
+			return lines.join("\n");
+		})
+		.join("\n\n");
+}
+
+function renderTodoDetail(theme: Theme, todo: TodoRecord, expanded: boolean): string {
+	const summary = renderTodoHeading(theme, todo);
+	if (!expanded) return summary;
+	const body = todo.body?.trim() || "No details yet.";
+	return [
+		summary,
+		theme.fg("muted", `Status: ${todo.status}`),
+		theme.fg("muted", `Tags: ${todo.tags.length ? todo.tags.join(", ") : "none"}`),
+		theme.fg("muted", `Created: ${todo.created_at || "unknown"}`),
+		"",
+		theme.fg("muted", "Body:"),
+		...body.split("\n").map((line) => theme.fg("text", `  ${line}`)),
+	].join("\n");
+}
+
+function expandHint(theme: Theme, text: string): string {
+	return `${text}\n${theme.fg("dim", `(${keyHint("app.tools.expand", "to expand")})`)}`;
+}
+
+function agentJson(todo: TodoFrontMatter): TodoFrontMatter {
+	return { ...todo, id: formatTodoId(todo.id) };
+}
+
+function serializeTodoList(todos: TodoFrontMatter[]): string {
+	const { assignedTodos, openTodos, closedTodos } = splitTodosByAssignment(todos);
+	return JSON.stringify(
+		{ assigned: assignedTodos.map(agentJson), open: openTodos.map(agentJson), closed: closedTodos.map(agentJson) },
+		null,
+		2,
+	);
+}
+
+// --- tool ------------------------------------------------------------------
+
+function runRecordAction(todosDir: string, params: TodoParamsType & { action: RecordAction }, owner: TodoLockOwner): Promise<TodoResult> | TodoResult {
+	const force = Boolean(params.force);
+	if (params.action === "create") {
+		if (!params.title) return { error: "title required" };
+		return createTodo(todosDir, { ...params, title: params.title }, owner);
+	}
+	if (!params.id) return { error: "id required" };
+	switch (params.action) {
+		case "get": {
+			const validated = validateTodoId(params.id);
+			if ("error" in validated) return validated;
+			return getTodo(todosDir, validated.id) ?? { error: `Todo ${formatTodoId(validated.id)} not found` };
+		}
+		case "update": {
+			const { title, status, tags, body, due } = params;
+			return updateTodo(todosDir, params.id, { title, status, tags, body, due }, owner, force);
+		}
+		case "append":
+			return appendTodoText(todosDir, params.id, params.body ?? "", owner, force);
+		case "claim":
+			return claimTodoAssignment(todosDir, params.id, owner, force);
+		case "release":
+			return releaseTodoAssignment(todosDir, params.id, owner, force);
+		case "delete":
+			return deleteTodo(todosDir, params.id, owner, force);
+		default:
+			return { error: `unknown action ${params.action}` };
+	}
+}
+
+// --- interactive components ---------------------------------------------------
 
 class TodoSelectorComponent extends Container implements Focusable {
-	private searchInput: Input;
-	private listContainer: Container;
-	private allTodos: TodoFrontMatter[];
-	private filteredTodos: TodoFrontMatter[];
+	private searchInput = new Input();
+	private listContainer = new Container();
+	private headerText = new Text("", 1, 0);
+	private hintText = new Text("", 1, 0);
+	private filteredTodos: TodoFrontMatter[] = [];
 	private selectedIndex = 0;
-	private onSelectCallback: (todo: TodoFrontMatter) => void;
-	private onCancelCallback: () => void;
-	private tui: TUI;
-	private theme: Theme;
-	private keybindings: KeybindingMatcher;
-	private headerText: Text;
-	private hintText: Text;
-	private currentSessionId?: string;
-
 	private _focused = false;
+
 	get focused(): boolean {
 		return this._focused;
 	}
@@ -180,224 +252,115 @@ class TodoSelectorComponent extends Container implements Focusable {
 	}
 
 	constructor(
-		tui: TUI,
-		theme: Theme,
-		keybindings: KeybindingMatcher,
-		todos: TodoFrontMatter[],
-		onSelect: (todo: TodoFrontMatter) => void,
-		onCancel: () => void,
-		initialSearchInput?: string,
-		currentSessionId?: string,
-		private onQuickAction?: (todo: TodoFrontMatter, action: "work" | "refine") => void,
+		private tui: TUI,
+		private theme: Theme,
+		private keybindings: KeybindingMatcher,
+		private allTodos: TodoFrontMatter[],
+		private currentSessionId: string | undefined,
+		initialSearch: string,
+		private onSelect: (todo: TodoFrontMatter) => void,
+		private onQuickAction: (todo: TodoFrontMatter, action: "work" | "refine") => void,
+		private onCancel: () => void,
 	) {
 		super();
-		this.tui = tui;
-		this.theme = theme;
-		this.keybindings = keybindings;
-		this.currentSessionId = currentSessionId;
-		this.allTodos = todos;
-		this.filteredTodos = todos;
-		this.onSelectCallback = onSelect;
-		this.onCancelCallback = onCancel;
-
-		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-		this.addChild(new Spacer(1));
-
-		this.headerText = new Text("", 1, 0);
-		this.addChild(this.headerText);
-		this.addChild(new Spacer(1));
-
-		this.searchInput = new Input();
-		if (initialSearchInput) {
-			this.searchInput.setValue(initialSearchInput);
-		}
-		this.searchInput.onSubmit = () => {
-			const selected = this.filteredTodos[this.selectedIndex];
-			if (selected) this.onSelectCallback(selected);
-		};
-		this.addChild(this.searchInput);
-
-		this.addChild(new Spacer(1));
-		this.listContainer = new Container();
-		this.addChild(this.listContainer);
-
-		this.addChild(new Spacer(1));
-		this.hintText = new Text("", 1, 0);
-		this.addChild(this.hintText);
-		this.addChild(new Spacer(1));
-		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-
-		this.updateHeader();
-		this.updateHints();
-		this.applyFilter(this.searchInput.getValue());
+		const border = () => new DynamicBorder((s: string) => theme.fg("accent", s));
+		this.searchInput.setValue(initialSearch);
+		this.searchInput.onSubmit = () => this.withSelected(onSelect);
+		for (const child of [
+			border(), new Spacer(1), this.headerText, new Spacer(1), this.searchInput, new Spacer(1),
+			this.listContainer, new Spacer(1), this.hintText, new Spacer(1), border(),
+		]) this.addChild(child);
+		this.applyFilter();
 	}
 
 	setTodos(todos: TodoFrontMatter[]): void {
 		this.allTodos = todos;
-		this.updateHeader();
-		this.applyFilter(this.searchInput.getValue());
+		this.applyFilter();
 		this.tui.requestRender();
 	}
 
-	getSearchValue(): string {
-		return this.searchInput.getValue();
+	private withSelected(fn: (todo: TodoFrontMatter) => void): void {
+		const selected = this.filteredTodos[this.selectedIndex];
+		if (selected) fn(selected);
 	}
 
-	private updateHeader(): void {
-		const openCount = this.allTodos.filter((todo) => !isTodoClosed(todo.status)).length;
-		const closedCount = this.allTodos.length - openCount;
-		const title = `Todos (${openCount} open, ${closedCount} closed)`;
-		this.headerText.setText(this.theme.fg("accent", this.theme.bold(title)));
-	}
-
-	private updateHints(): void {
-		this.hintText.setText(
-			this.theme.fg(
-				"dim",
-				"Type to search • ↑↓ select • Enter actions • Ctrl+Shift+W work • Ctrl+Shift+R refine • Esc close",
-			),
-		);
-	}
-
-	private applyFilter(query: string): void {
-		this.filteredTodos = searchTodos(this.allTodos, query);
+	private applyFilter(): void {
+		this.filteredTodos = searchTodos(this.allTodos, this.searchInput.getValue());
 		this.selectedIndex = 0;
 		this.updateList();
 	}
 
+	/** Rebuilds every themed line from current state. */
 	private updateList(): void {
+		const { theme } = this;
+		const openCount = this.allTodos.filter((todo) => !isTodoClosed(todo.status)).length;
+		const title = `Todos (${openCount} open, ${this.allTodos.length - openCount} closed)`;
+		this.headerText.setText(theme.fg("accent", theme.bold(title)));
+		const hint = "Type to search • ↑↓ select • Enter actions • Ctrl+Shift+W work • Ctrl+Shift+R refine • Esc close";
+		this.hintText.setText(theme.fg("dim", hint));
 		this.listContainer.clear();
-
-		if (this.filteredTodos.length === 0) {
-			this.listContainer.addChild(new Text(this.theme.fg("muted", "  No matching todos"), 0, 0));
+		const todos = this.filteredTodos;
+		if (todos.length === 0) {
+			this.listContainer.addChild(new Text(theme.fg("muted", "  No matching todos"), 0, 0));
 			return;
 		}
-
 		const maxVisible = 10;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredTodos.length - maxVisible),
-		);
-		const endIndex = Math.min(startIndex + maxVisible, this.filteredTodos.length);
-
-		for (let i = startIndex; i < endIndex; i += 1) {
-			const todo = this.filteredTodos[i];
-			if (!todo) continue;
-			const isSelected = i === this.selectedIndex;
+		const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), todos.length - maxVisible));
+		const end = Math.min(start + maxVisible, todos.length);
+		for (let i = start; i < end; i += 1) {
+			const todo = todos[i];
+			const selected = i === this.selectedIndex;
 			const closed = isTodoClosed(todo.status);
-			const prefix = isSelected ? this.theme.fg("accent", "→ ") : "  ";
-			const titleColor = isSelected ? "accent" : closed ? "dim" : "text";
-			const statusColor = closed ? "dim" : "success";
-			const tagText = todo.tags.length ? ` [${todo.tags.join(", ")}]` : "";
-			const assignmentText = renderAssignmentSuffix(this.theme, todo, this.currentSessionId);
 			const line =
-				prefix +
-				this.theme.fg("accent", formatTodoId(todo.id)) +
+				(selected ? theme.fg("accent", "→ ") : "  ") +
+				theme.fg("accent", formatTodoId(todo.id)) +
 				" " +
-				this.theme.fg(titleColor, todo.title || "(untitled)") +
-				this.theme.fg("muted", tagText) +
-				assignmentText +
+				theme.fg(selected ? "accent" : closed ? "dim" : "text", todoTitle(todo)) +
+				theme.fg("muted", todo.tags.length ? ` [${todo.tags.join(", ")}]` : "") +
+				renderAssignment(theme, todo, this.currentSessionId) +
 				" " +
-				this.theme.fg(statusColor, `(${todo.status || "open"})`);
+				theme.fg(closed ? "dim" : "success", `(${todo.status})`);
 			this.listContainer.addChild(new Text(line, 0, 0));
 		}
-
-		if (startIndex > 0 || endIndex < this.filteredTodos.length) {
-			const scrollInfo = this.theme.fg(
-				"dim",
-				`  (${this.selectedIndex + 1}/${this.filteredTodos.length})`,
-			);
-			this.listContainer.addChild(new Text(scrollInfo, 0, 0));
+		if (start > 0 || end < todos.length) {
+			this.listContainer.addChild(new Text(theme.fg("dim", `  (${this.selectedIndex + 1}/${todos.length})`), 0, 0));
 		}
 	}
 
 	handleInput(keyData: string): void {
 		const kb = this.keybindings;
-		if (kb.matches(keyData, "tui.select.up")) {
-			if (this.filteredTodos.length === 0) return;
-			this.selectedIndex = this.selectedIndex === 0 ? this.filteredTodos.length - 1 : this.selectedIndex - 1;
+		const count = this.filteredTodos.length;
+		if (kb.matches(keyData, "tui.select.up") || kb.matches(keyData, "tui.select.down")) {
+			if (count === 0) return;
+			const delta = kb.matches(keyData, "tui.select.up") ? -1 : 1;
+			this.selectedIndex = (this.selectedIndex + delta + count) % count;
 			this.updateList();
-			return;
+		} else if (kb.matches(keyData, "tui.select.confirm")) {
+			this.withSelected(this.onSelect);
+		} else if (kb.matches(keyData, "tui.select.cancel")) {
+			this.onCancel();
+		} else if (matchesKey(keyData, Key.ctrlShift("r"))) {
+			this.withSelected((todo) => this.onQuickAction(todo, "refine"));
+		} else if (matchesKey(keyData, Key.ctrlShift("w"))) {
+			this.withSelected((todo) => this.onQuickAction(todo, "work"));
+		} else {
+			this.searchInput.handleInput(keyData);
+			this.applyFilter();
 		}
-		if (kb.matches(keyData, "tui.select.down")) {
-			if (this.filteredTodos.length === 0) return;
-			this.selectedIndex = this.selectedIndex === this.filteredTodos.length - 1 ? 0 : this.selectedIndex + 1;
-			this.updateList();
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.confirm")) {
-			const selected = this.filteredTodos[this.selectedIndex];
-			if (selected) this.onSelectCallback(selected);
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.cancel")) {
-			this.onCancelCallback();
-			return;
-		}
-		if (matchesKey(keyData, Key.ctrlShift("r"))) {
-			const selected = this.filteredTodos[this.selectedIndex];
-			if (selected && this.onQuickAction) this.onQuickAction(selected, "refine");
-			return;
-		}
-		if (matchesKey(keyData, Key.ctrlShift("w"))) {
-			const selected = this.filteredTodos[this.selectedIndex];
-			if (selected && this.onQuickAction) this.onQuickAction(selected, "work");
-			return;
-		}
-		this.searchInput.handleInput(keyData);
-		this.applyFilter(this.searchInput.getValue());
 	}
 
 	override invalidate(): void {
 		super.invalidate();
-		this.updateHeader();
-		this.updateHints();
 		this.updateList();
 	}
 }
 
-class TodoActionMenuComponent extends Container {
+/** A bordered title over a select list; used for the action menu and confirmations. */
+class MenuComponent extends Container {
 	private selectList: SelectList;
-	private onSelectCallback: (action: TodoMenuAction) => void;
-	private onCancelCallback: () => void;
 
-	constructor(
-		theme: Theme,
-		todo: TodoRecord,
-		onSelect: (action: TodoMenuAction) => void,
-		onCancel: () => void,
-	) {
+	constructor(theme: Theme, title: string, options: SelectItem[], onSelect: (value: string) => void, onCancel: () => void) {
 		super();
-		this.onSelectCallback = onSelect;
-		this.onCancelCallback = onCancel;
-
-		const closed = isTodoClosed(todo.status);
-		const title = todo.title || "(untitled)";
-		const options: SelectItem[] = [
-			{ value: "view", label: "view", description: "View todo" },
-			{ value: "work", label: "work", description: "Work on todo" },
-			{ value: "refine", label: "refine", description: "Refine task" },
-			...(closed
-				? [{ value: "reopen", label: "reopen", description: "Reopen todo" }]
-				: [{ value: "close", label: "close", description: "Close todo" }]),
-			...(todo.assigned_to_session
-				? [{ value: "release", label: "release", description: "Release assignment" }]
-				: []),
-			{ value: "copyPath", label: "copy path", description: "Copy absolute path to clipboard" },
-			{ value: "copyText", label: "copy text", description: "Copy title and body to clipboard" },
-			{ value: "delete", label: "delete", description: "Delete todo" },
-		];
-
-		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-		this.addChild(
-			new Text(
-				theme.fg(
-					"accent",
-					theme.bold(`Actions for ${formatTodoId(todo.id)} "${title}"`),
-				),
-			),
-		);
-
 		this.selectList = new SelectList(options, options.length, {
 			selectedPrefix: (text) => theme.fg("accent", text),
 			selectedText: (text) => theme.fg("accent", text),
@@ -405,10 +368,10 @@ class TodoActionMenuComponent extends Container {
 			scrollInfo: (text) => theme.fg("dim", text),
 			noMatch: (text) => theme.fg("warning", text),
 		});
-
-		this.selectList.onSelect = (item) => this.onSelectCallback(item.value as TodoMenuAction);
-		this.selectList.onCancel = () => this.onCancelCallback();
-
+		this.selectList.onSelect = (item) => onSelect(item.value);
+		this.selectList.onCancel = onCancel;
+		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+		this.addChild(new Text(theme.fg("accent", theme.bold(title))));
 		this.addChild(this.selectList);
 		this.addChild(new Text(theme.fg("dim", "Enter to confirm • Esc back")));
 		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
@@ -417,209 +380,116 @@ class TodoActionMenuComponent extends Container {
 	handleInput(keyData: string): void {
 		this.selectList.handleInput(keyData);
 	}
-
-	override invalidate(): void {
-		super.invalidate();
-	}
 }
 
-class TodoDeleteConfirmComponent extends Container {
-	private selectList: SelectList;
-	private onConfirm: (confirmed: boolean) => void;
-
-	constructor(theme: Theme, message: string, onConfirm: (confirmed: boolean) => void) {
-		super();
-		this.onConfirm = onConfirm;
-
-		const options: SelectItem[] = [
-			{ value: "yes", label: "Yes" },
-			{ value: "no", label: "No" },
-		];
-
-		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-		this.addChild(new Text(theme.fg("accent", message)));
-
-		this.selectList = new SelectList(options, options.length, {
-			selectedPrefix: (text) => theme.fg("accent", text),
-			selectedText: (text) => theme.fg("accent", text),
-			description: (text) => theme.fg("muted", text),
-			scrollInfo: (text) => theme.fg("dim", text),
-			noMatch: (text) => theme.fg("warning", text),
-		});
-
-		this.selectList.onSelect = (item) => this.onConfirm(item.value === "yes");
-		this.selectList.onCancel = () => this.onConfirm(false);
-
-		this.addChild(this.selectList);
-		this.addChild(new Text(theme.fg("dim", "Enter to confirm • Esc back")));
-		this.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-	}
-
-	handleInput(keyData: string): void {
-		this.selectList.handleInput(keyData);
-	}
-
-	override invalidate(): void {
-		super.invalidate();
-	}
+function todoMenuOptions(todo: TodoRecord): SelectItem[] {
+	const option = (value: TodoMenuAction, description: string, label: string = value): SelectItem => ({ value, label, description });
+	return [
+		option("view", "View todo"),
+		option("work", "Work on todo"),
+		option("refine", "Refine task"),
+		isTodoClosed(todo.status) ? option("reopen", "Reopen todo") : option("close", "Close todo"),
+		...(todo.assigned_to_session ? [option("release", "Release assignment")] : []),
+		option("copyPath", "Copy absolute path to clipboard", "copy path"),
+		option("copyText", "Copy title and body to clipboard", "copy text"),
+		option("delete", "Move todo to .trash"),
+	];
 }
 
-class TodoDetailOverlayComponent {
-	private todo: TodoRecord;
-	private theme: Theme;
-	private tui: TUI;
+class TodoDetailOverlayComponent implements Component {
 	private markdown: Markdown;
 	private scrollOffset = 0;
 	private viewHeight = 0;
 	private totalLines = 0;
-	private onAction: (action: TodoOverlayAction) => void;
-	private keybindings: KeybindingMatcher;
 
 	constructor(
-		tui: TUI,
-		theme: Theme,
-		keybindings: KeybindingMatcher,
-		todo: TodoRecord,
-		onAction: (action: TodoOverlayAction) => void,
+		private tui: TUI,
+		private theme: Theme,
+		private keybindings: KeybindingMatcher,
+		private todo: TodoRecord,
+		private onAction: (action: "back" | "work") => void,
 	) {
-		this.tui = tui;
-		this.theme = theme;
-		this.keybindings = keybindings;
-		this.todo = todo;
-		this.onAction = onAction;
-		this.markdown = new Markdown(this.getMarkdownText(), 1, 0, getMarkdownTheme());
+		this.markdown = this.buildMarkdown();
 	}
 
-	private getMarkdownText(): string {
-		const body = this.todo.body?.trim();
-		return body ? body : "_No details yet._";
+	private buildMarkdown(): Markdown {
+		return new Markdown(this.todo.body?.trim() || "_No details yet._", 1, 0, getMarkdownTheme());
 	}
 
 	handleInput(keyData: string): void {
 		const kb = this.keybindings;
-		if (kb.matches(keyData, "tui.select.cancel")) {
-			this.onAction("back");
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.confirm")) {
-			this.onAction("work");
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.up")) {
-			this.scrollBy(-1);
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.down")) {
-			this.scrollBy(1);
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.pageUp") || matchesKey(keyData, Key.left)) {
-			this.scrollBy(-this.viewHeight || -1);
-			return;
-		}
-		if (kb.matches(keyData, "tui.select.pageDown") || matchesKey(keyData, Key.right)) {
-			this.scrollBy(this.viewHeight || 1);
-			return;
-		}
+		if (kb.matches(keyData, "tui.select.cancel")) this.onAction("back");
+		else if (kb.matches(keyData, "tui.select.confirm")) this.onAction("work");
+		else if (kb.matches(keyData, "tui.select.up")) this.scrollBy(-1);
+		else if (kb.matches(keyData, "tui.select.down")) this.scrollBy(1);
+		else if (kb.matches(keyData, "tui.select.pageUp") || matchesKey(keyData, Key.left)) this.scrollBy(-(this.viewHeight || 1));
+		else if (kb.matches(keyData, "tui.select.pageDown") || matchesKey(keyData, Key.right)) this.scrollBy(this.viewHeight || 1);
 	}
 
 	render(width: number): string[] {
-		const maxHeight = this.getMaxHeight();
-		const headerLines = 3;
-		const footerLines = 3;
-		const borderLines = 2;
+		const { theme } = this;
 		const innerWidth = Math.max(10, width - 2);
-		const contentHeight = Math.max(1, maxHeight - headerLines - footerLines - borderLines);
-
+		const maxHeight = Math.max(10, Math.floor((this.tui.terminal.rows || 24) * 0.8));
+		// Title, meta, and a gap above; a gap and the action line below; two borders.
+		this.viewHeight = Math.max(1, maxHeight - 3 - 2 - 2);
 		const markdownLines = this.markdown.render(innerWidth);
 		this.totalLines = markdownLines.length;
-		this.viewHeight = contentHeight;
-		const maxScroll = Math.max(0, this.totalLines - contentHeight);
-		this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, maxScroll));
+		this.scrollBy(0);
 
-		const visibleLines = markdownLines.slice(this.scrollOffset, this.scrollOffset + contentHeight);
-		const lines: string[] = [];
+		const visible = markdownLines.slice(this.scrollOffset, this.scrollOffset + this.viewHeight);
+		const padding = Array.from({ length: this.viewHeight - visible.length }, () => "");
+		const lines = [this.titleLine(innerWidth), this.metaLine(), "", ...visible, ...padding, "", this.actionLine()];
 
-		lines.push(this.buildTitleLine(innerWidth));
-		lines.push(this.buildMetaLine(innerWidth));
-		lines.push("");
-
-		for (const line of visibleLines) {
-			lines.push(truncateToWidth(line, innerWidth));
-		}
-		while (lines.length < headerLines + contentHeight) {
-			lines.push("");
-		}
-
-		lines.push("");
-		lines.push(this.buildActionLine(innerWidth));
-
-		const borderColor = (text: string) => this.theme.fg("borderMuted", text);
-		const top = borderColor(`┌${"─".repeat(innerWidth)}┐`);
-		const bottom = borderColor(`└${"─".repeat(innerWidth)}┘`);
-		const framedLines = lines.map((line) => {
+		const border = (text: string) => theme.fg("borderMuted", text);
+		const framed = lines.map((line) => {
 			const truncated = truncateToWidth(line, innerWidth);
-			const padding = Math.max(0, innerWidth - visibleWidth(truncated));
-			return borderColor("│") + truncated + " ".repeat(padding) + borderColor("│");
+			return border("│") + truncated + " ".repeat(Math.max(0, innerWidth - visibleWidth(truncated))) + border("│");
 		});
-
-		return [top, ...framedLines, bottom].map((line) => truncateToWidth(line, width));
-	}
-
-	invalidate(): void {
-		this.markdown = new Markdown(this.getMarkdownText(), 1, 0, getMarkdownTheme());
-	}
-
-	private getMaxHeight(): number {
-		const rows = this.tui.terminal.rows || 24;
-		return Math.max(10, Math.floor(rows * 0.8));
-	}
-
-	private buildTitleLine(width: number): string {
-		const titleText = this.todo.title
-			? ` ${this.todo.title} `
-			: ` Todo ${formatTodoId(this.todo.id)} `;
-		const titleWidth = visibleWidth(titleText);
-		if (titleWidth >= width) {
-			return truncateToWidth(this.theme.fg("accent", titleText.trim()), width);
-		}
-		const leftWidth = Math.max(0, Math.floor((width - titleWidth) / 2));
-		const rightWidth = Math.max(0, width - titleWidth - leftWidth);
-		return (
-			this.theme.fg("borderMuted", "─".repeat(leftWidth)) +
-			this.theme.fg("accent", titleText) +
-			this.theme.fg("borderMuted", "─".repeat(rightWidth))
+		return [border(`┌${"─".repeat(innerWidth)}┐`), ...framed, border(`└${"─".repeat(innerWidth)}┘`)].map((line) =>
+			truncateToWidth(line, width),
 		);
 	}
 
-	private buildMetaLine(width: number): string {
-		const status = this.todo.status || "open";
-		const statusColor = isTodoClosed(status) ? "dim" : "success";
-		const tagText = this.todo.tags.length ? this.todo.tags.join(", ") : "no tags";
-		const line =
-			this.theme.fg("accent", formatTodoId(this.todo.id)) +
-			this.theme.fg("muted", " • ") +
-			this.theme.fg(statusColor, status) +
-			this.theme.fg("muted", " • ") +
-			this.theme.fg("muted", tagText);
-		return truncateToWidth(line, width);
+	invalidate(): void {
+		this.markdown = this.buildMarkdown();
 	}
 
-	private buildActionLine(width: number): string {
-		const work = this.theme.fg("accent", "enter") + this.theme.fg("muted", " work on todo");
-		const back = this.theme.fg("dim", "esc back");
-		const nav = this.theme.fg("dim", "↑/↓: move. ←/→: page.");
-		const pieces = [work, back, nav];
+	private titleLine(width: number): string {
+		const titleText = this.todo.title ? ` ${this.todo.title} ` : ` Todo ${formatTodoId(this.todo.id)} `;
+		const titleWidth = visibleWidth(titleText);
+		if (titleWidth >= width) return this.theme.fg("accent", titleText.trim());
+		const left = Math.floor((width - titleWidth) / 2);
+		return (
+			this.theme.fg("borderMuted", "─".repeat(left)) +
+			this.theme.fg("accent", titleText) +
+			this.theme.fg("borderMuted", "─".repeat(width - titleWidth - left))
+		);
+	}
 
-		let line = pieces.join(this.theme.fg("muted", " • "));
+	private metaLine(): string {
+		const { theme, todo } = this;
+		const separator = theme.fg("muted", " • ");
+		return (
+			theme.fg("accent", formatTodoId(todo.id)) +
+			separator +
+			theme.fg(isTodoClosed(todo.status) ? "dim" : "success", todo.status) +
+			separator +
+			theme.fg("muted", todo.tags.length ? todo.tags.join(", ") : "no tags")
+		);
+	}
+
+	private actionLine(): string {
+		const { theme } = this;
+		let line = [
+			theme.fg("accent", "enter") + theme.fg("muted", " work on todo"),
+			theme.fg("dim", "esc back"),
+			theme.fg("dim", "↑/↓: move. ←/→: page."),
+		].join(theme.fg("muted", " • "));
 		if (this.totalLines > this.viewHeight) {
-			const start = Math.min(this.totalLines, this.scrollOffset + 1);
 			const end = Math.min(this.totalLines, this.scrollOffset + this.viewHeight);
-			const scrollInfo = this.theme.fg("dim", ` ${start}-${end}/${this.totalLines}`);
-			line += scrollInfo;
+			line += theme.fg("dim", ` ${this.scrollOffset + 1}-${end}/${this.totalLines}`);
 		}
-
-		return truncateToWidth(line, width);
+		return line;
 	}
 
 	private scrollBy(delta: number): void {
@@ -628,273 +498,43 @@ class TodoDetailOverlayComponent {
 	}
 }
 
-async function garbageCollectTodos(
-	todosDir: string,
-	settings: TodoSettings,
-	ctx: ExtensionContext,
-): Promise<number> {
-	if (!settings.gc) return 0;
-
-	let entries: string[] = [];
-	try {
-		entries = await fs.readdir(todosDir);
-	} catch {
-		return 0;
-	}
-
-	let moveFailures = 0;
-	const cutoff = Date.now() - settings.gcDays * 24 * 60 * 60 * 1000;
-	await Promise.all(
-		entries
-			.map((entry) => ({ entry, id: todoIdFromFilename(entry) }))
-			.filter((item): item is { entry: string; id: string } => item.id !== null)
-			.map(async ({ entry, id }) => {
-				const filePath = path.join(todosDir, entry);
-				let release: (() => Promise<void>) | null = null;
-				try {
-					// Avoid contending for locks on open or recently closed todos.
-					const preview = await fs.readFile(filePath, "utf8");
-					const previewParts = splitFrontMatter(preview);
-					const previewTodo = parseFrontMatter(previewParts.frontMatter, id);
-					if (!isTodoClosed(previewTodo.status)) return;
-					const previewDate = Date.parse(previewTodo.updated_at || previewTodo.created_at);
-					if (!Number.isFinite(previewDate) || previewDate >= cutoff) return;
-					const lock = await acquireLock(todosDir, id, lockOwner(ctx), true, settings);
-					if (typeof lock === "object") return;
-					release = lock;
-					const content = await fs.readFile(filePath, "utf8");
-					const { frontMatter } = splitFrontMatter(content);
-					const parsed = parseFrontMatter(frontMatter, id);
-					if (!isTodoClosed(parsed.status)) return;
-					const createdAt = Date.parse(parsed.updated_at || parsed.created_at);
-					if (!Number.isFinite(createdAt)) return;
-					if (createdAt < cutoff) {
-						// Move to .trash instead of deleting: GC must never destroy data.
-						const trashDir = path.join(todosDir, ".trash");
-						try {
-							await fs.mkdir(trashDir, { recursive: true });
-							await fs.rename(filePath, path.join(trashDir, entry));
-						} catch {
-							moveFailures += 1;
-						}
-					}
-				} catch {
-					// ignore unreadable or concurrently removed todo
-				} finally {
-					await release?.();
-				}
-			}),
-	);
-	return moveFailures;
-}
-
-function getTodoTitle(todo: TodoFrontMatter): string {
-	return todo.title || "(untitled)";
-}
-
-function formatAssignmentSuffix(todo: TodoFrontMatter): string {
-	return todo.assigned_to_session ? ` (assigned: ${todo.assigned_to_session})` : "";
-}
-
-function renderAssignmentSuffix(
-	theme: Theme,
-	todo: TodoFrontMatter,
-	currentSessionId?: string,
-): string {
-	if (!todo.assigned_to_session) return "";
-	const isCurrent = todo.assigned_to_session === currentSessionId;
-	const color = isCurrent ? "success" : "dim";
-	const suffix = isCurrent ? ", current" : "";
-	return theme.fg(color, ` (assigned: ${todo.assigned_to_session}${suffix})`);
-}
-
-function formatTodoHeading(todo: TodoFrontMatter): string {
-	const tagText = todo.tags.length ? ` [${todo.tags.join(", ")}]` : "";
-	const dueText = todo.due ? ` [due ${todo.due.slice(0, 10)}]` : "";
-	return `${formatTodoId(todo.id)} ${getTodoTitle(todo)}${tagText}${dueText}${formatAssignmentSuffix(todo)}`;
-}
-
-function buildRefinePrompt(todoId: string, title: string): string {
-	return (
-		`let's refine task ${formatTodoId(todoId)} "${title}": ` +
-		"Ask me for the missing details needed to refine the todo together. Do not rewrite the todo yet and do not make assumptions. " +
-		"Ask clear, concrete questions and wait for my answers before drafting any structured description.\n\n"
-	);
-}
-
-function formatTodoList(todos: TodoFrontMatter[]): string {
-	if (!todos.length) return "No todos.";
-
-	const { assignedTodos, openTodos, closedTodos } = splitTodosByAssignment(todos);
-	const lines: string[] = [];
-	const pushSection = (label: string, sectionTodos: TodoFrontMatter[]) => {
-		lines.push(`${label} (${sectionTodos.length}):`);
-		if (!sectionTodos.length) {
-			lines.push("  none");
-			return;
-		}
-		for (const todo of sectionTodos) {
-			lines.push(`  ${formatTodoHeading(todo)}`);
-		}
-	};
-
-	pushSection("Assigned todos", assignedTodos);
-	pushSection("Open todos", openTodos);
-	pushSection("Closed todos", closedTodos);
-	return lines.join("\n");
-}
-
-function serializeTodoForAgent(todo: TodoRecord): string {
-	const payload = { ...todo, id: formatTodoId(todo.id) };
-	return JSON.stringify(payload, null, 2);
-}
-
-function filterTodosForTool(
-	todos: TodoFrontMatter[],
-	params: { tag?: string; status?: string; query?: string; limit?: number },
-): TodoFrontMatter[] {
-	// Status, tag, query, then limit, in the order callers expect.
-	return selectTodos(todos, params);
-}
-
-function serializeTodoListForAgent(todos: TodoFrontMatter[]): string {
-	const { assignedTodos, openTodos, closedTodos } = splitTodosByAssignment(todos);
-	const mapTodo = (todo: TodoFrontMatter) => ({ ...todo, id: formatTodoId(todo.id) });
-	return JSON.stringify(
-		{
-			assigned: assignedTodos.map(mapTodo),
-			open: openTodos.map(mapTodo),
-			closed: closedTodos.map(mapTodo),
-		},
-		null,
-		2,
-	);
-}
-
-function renderTodoHeading(theme: Theme, todo: TodoFrontMatter, currentSessionId?: string): string {
-	const closed = isTodoClosed(getTodoStatus(todo));
-	const titleColor = closed ? "dim" : "text";
-	const tagText = todo.tags.length ? theme.fg("dim", ` [${todo.tags.join(", ")}]`) : "";
-	const dueText = todo.due ? theme.fg("warning", ` [due ${todo.due.slice(0, 10)}]`) : "";
-	const assignmentText = renderAssignmentSuffix(theme, todo, currentSessionId);
-	return (
-		theme.fg("accent", formatTodoId(todo.id)) +
-		" " +
-		theme.fg(titleColor, getTodoTitle(todo)) +
-		tagText +
-		dueText +
-		assignmentText
-	);
-}
-
-function renderTodoList(
-	theme: Theme,
-	todos: TodoFrontMatter[],
-	expanded: boolean,
-	currentSessionId?: string,
-): string {
-	if (!todos.length) return theme.fg("dim", "No todos");
-
-	const { assignedTodos, openTodos, closedTodos } = splitTodosByAssignment(todos);
-	const lines: string[] = [];
-	const pushSection = (label: string, sectionTodos: TodoFrontMatter[]) => {
-		lines.push(theme.fg("muted", `${label} (${sectionTodos.length})`));
-		if (!sectionTodos.length) {
-			lines.push(theme.fg("dim", "  none"));
-			return;
-		}
-		const maxItems = expanded ? sectionTodos.length : Math.min(sectionTodos.length, 3);
-		for (let i = 0; i < maxItems; i++) {
-			lines.push(`  ${renderTodoHeading(theme, sectionTodos[i], currentSessionId)}`);
-		}
-		if (!expanded && sectionTodos.length > maxItems) {
-			lines.push(theme.fg("dim", `  ... ${sectionTodos.length - maxItems} more`));
-		}
-	};
-
-	const sections: Array<{ label: string; todos: TodoFrontMatter[] }> = [
-		{ label: "Assigned todos", todos: assignedTodos },
-		{ label: "Open todos", todos: openTodos },
-		{ label: "Closed todos", todos: closedTodos },
-	];
-
-	sections.forEach((section, index) => {
-		if (index > 0) lines.push("");
-		pushSection(section.label, section.todos);
-	});
-
-	return lines.join("\n");
-}
-
-function renderTodoDetail(theme: Theme, todo: TodoRecord, expanded: boolean): string {
-	const summary = renderTodoHeading(theme, todo);
-	if (!expanded) return summary;
-
-	const tags = todo.tags.length ? todo.tags.join(", ") : "none";
-	const createdAt = todo.created_at || "unknown";
-	const bodyText = todo.body?.trim() ? todo.body.trim() : "No details yet.";
-	const bodyLines = bodyText.split("\n");
-
-	const lines = [
-		summary,
-		theme.fg("muted", `Status: ${getTodoStatus(todo)}`),
-		theme.fg("muted", `Tags: ${tags}`),
-		theme.fg("muted", `Created: ${createdAt}`),
-		"",
-		theme.fg("muted", "Body:"),
-		...bodyLines.map((line) => theme.fg("text", `  ${line}`)),
-	];
-
-	return lines.join("\n");
-}
-
-function appendExpandHint(theme: Theme, text: string): string {
-	return `${text}\n${theme.fg("dim", `(${keyHint("app.tools.expand", "to expand")})`)}`;
-}
+// --- extension -----------------------------------------------------------------
 
 export default function todosExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		const todosDir = getTodosDir(ctx.cwd);
 		if (!existsSync(todosDir)) return;
 		await ensureTodosDir(todosDir);
-		const settings = await readTodoSettings(todosDir);
-		const gcMoveFailures = await garbageCollectTodos(todosDir, settings, ctx);
-		if (gcMoveFailures > 0 && ctx.hasUI) {
-			ctx.ui.notify(`Todo cleanup could not move ${gcMoveFailures} closed item(s) to .trash.`, "warning");
+		const failures = await collectGarbage(todosDir, lockOwner(ctx));
+		if (failures > 0 && ctx.hasUI) {
+			ctx.ui.notify(`Todo cleanup could not move ${failures} closed item(s) to .trash.`, "warning");
 		}
 	});
 
-	// Tell the agent the project has a shared backlog (only when it does), so
-	// it checks the todo tool for tracked work instead of re-planning blindly.
+	// Tell the agent about the backlog only when it has todos, so it checks
+	// tracked work instead of re-planning blindly.
 	pi.on("before_agent_start", (event, ctx) => {
 		const todosDir = getTodosDir(ctx.cwd);
-		if (!existsSync(todosDir)) {
-			return;
-		}
 		let hasTodos = false;
 		try {
-			hasTodos = readdirSync(todosDir).some((e) => todoIdFromFilename(e) !== null);
+			hasTodos = readdirSync(todosDir).some((entry) => todoIdFromFilename(entry) !== null);
 		} catch {
 			return;
 		}
-		if (!hasTodos) {
-			return;
-		}
-		const note =
-			`This project has file-backed todos in ${todosDir} (todo tool). Before planning new work, ` +
-			"check whether the work is already tracked (todo action=list). If it is, claim the todo " +
+		if (!hasTodos) return;
+		const guideline =
+			`The todo tool is available for this project backlog. This project has file-backed todos in ${todosDir} (todo tool). ` +
+			"Before planning new work, check whether the work is already tracked (todo action=list). If it is, claim the todo " +
 			"before working on it and close it when complete.";
-		const guideline = `The todo tool is available for this project backlog. ${note}`;
-		if (!event.systemPromptOptions.promptGuidelines.includes(guideline)) {
-			event.systemPromptOptions.promptGuidelines.push(guideline);
-		}
+		const guidelines = event.systemPromptOptions.promptGuidelines;
+		if (!guidelines.includes(guideline)) guidelines.push(guideline);
 	});
 
 	pi.registerTool({
 		name: "todo",
 		label: "Todo",
 		description:
-			`Manage file-based todos stored as markdown files under <project>/.pi/todos (override with PI_TODO_PATH). ` +
+			"Manage file-based todos stored as markdown files under <project>/.pi/todos (override with PI_TODO_PATH). " +
 			"Actions: list, list-all, get, create, update, append, delete, claim, release, validate. " +
 			"list/list-all accept optional filters: status (open, closed, or exact), tag, query (fuzzy text), limit. " +
 			"Title is the short summary; body is long-form markdown notes (update replaces, append adds). " +
@@ -904,354 +544,62 @@ export default function todosExtension(pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const todosDir = getTodosDir(ctx.cwd);
-			const action = params.action as TodoAction;
+			const action = params.action as (typeof TODO_ACTIONS)[number];
+			const reply = (text: string, details: TodoToolDetails) => ({ content: [{ type: "text" as const, text }], details });
 
-			switch (action) {
-				case "list": {
-					const todos = await listTodos(todosDir);
-					const filtered = filterTodosForTool(todos, { ...params, limit: undefined });
-					const { assignedTodos, openTodos } = splitTodosByAssignment(filtered);
-					const eligibleTodos = params.status?.trim().toLowerCase() === "closed"
-						? filtered
-						: [...assignedTodos, ...openTodos];
-					const limit = params.limit;
-					const listedTodos = limit !== undefined && limit > 0
-						? eligibleTodos.slice(0, Math.floor(limit))
-						: eligibleTodos;
-					const currentSessionId = ctx.sessionManager.getSessionId();
-					const warning = await getTodoGitWarning(todosDir);
-					return {
-						content: [{ type: "text", text: withGitWarning(serializeTodoListForAgent(listedTodos), warning) }],
-						details: { action: "list", todos: listedTodos, currentSessionId, warning },
-					};
-				}
-
-				case "list-all": {
-					const todos = await listTodos(todosDir);
-					const filtered = filterTodosForTool(todos, params);
-					const currentSessionId = ctx.sessionManager.getSessionId();
-					const warning = await getTodoGitWarning(todosDir);
-					return {
-						content: [{ type: "text", text: withGitWarning(serializeTodoListForAgent(filtered), warning) }],
-						details: { action: "list-all", todos: filtered, currentSessionId, warning },
-					};
-				}
-
-				case "get": {
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "get", error: "id required" },
-						};
-					}
-					const validated = validateTodoId(params.id);
-					if ("error" in validated) {
-						return {
-							content: [{ type: "text", text: validated.error }],
-							details: { action: "get", error: validated.error },
-						};
-					}
-					const normalizedId = validated.id;
-					const displayId = formatTodoId(normalizedId);
-					const filePath = getTodoPath(todosDir, normalizedId);
-					const todo = ensureTodoExists(filePath, normalizedId);
-					if (!todo) {
-						return {
-							content: [{ type: "text", text: `Todo ${displayId} not found` }],
-							details: { action: "get", error: "not found" },
-						};
-					}
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(todo) }],
-						details: { action: "get", todo },
-					};
-				}
-
-				case "create": {
-					const fieldError = validateTodoFields(params);
-					if (fieldError) return { content: [{ type: "text", text: fieldError }], details: { action: "create", error: fieldError } };
-					if (!params.title) {
-						return {
-							content: [{ type: "text", text: "Error: title required" }],
-							details: { action: "create", error: "title required" },
-						};
-					}
-					const result = await createTodo(todosDir, { ...params, title: params.title }, lockOwner(ctx));
-
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "create", error: result.error },
-						};
-					}
-
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(result) }],
-						details: { action: "create", todo: result },
-					};
-				}
-
-				case "update": {
-					const fieldError = validateTodoFields(params);
-					if (fieldError) return { content: [{ type: "text", text: fieldError }], details: { action: "update", error: fieldError } };
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "update", error: "id required" },
-						};
-					}
-					const validated = validateTodoId(params.id);
-					if ("error" in validated) {
-						return {
-							content: [{ type: "text", text: validated.error }],
-							details: { action: "update", error: validated.error },
-						};
-					}
-					const displayId = formatTodoId(validated.id);
-					if (!existsSync(getTodoPath(todosDir, validated.id))) {
-						return {
-							content: [{ type: "text", text: `Todo ${displayId} not found` }],
-							details: { action: "update", error: "not found" },
-						};
-					}
-					const result = await updateTodo(
-						todosDir,
-						validated.id,
-						{
-							title: params.title,
-							status: params.status,
-							tags: params.tags,
-							body: params.body,
-							due: params.due,
-						},
-						lockOwner(ctx),
-						Boolean(params.force),
-					);
-
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "update", error: result.error },
-						};
-					}
-
-					const updatedTodo = result as TodoRecord;
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(updatedTodo) }],
-						details: { action: "update", todo: updatedTodo },
-					};
-				}
-
-				case "append": {
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "append", error: "id required" },
-						};
-					}
-					const validated = validateTodoId(params.id);
-					if ("error" in validated) {
-						return {
-							content: [{ type: "text", text: validated.error }],
-							details: { action: "append", error: validated.error },
-						};
-					}
-					const displayId = formatTodoId(validated.id);
-					if (!existsSync(getTodoPath(todosDir, validated.id))) {
-						return {
-							content: [{ type: "text", text: `Todo ${displayId} not found` }],
-							details: { action: "append", error: "not found" },
-						};
-					}
-					const result = await appendTodoText(
-						todosDir,
-						validated.id,
-						params.body ?? "",
-						lockOwner(ctx),
-						Boolean(params.force),
-					);
-
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "append", error: result.error },
-						};
-					}
-
-					const updatedTodo = result as TodoRecord;
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(updatedTodo) }],
-						details: { action: "append", todo: updatedTodo },
-					};
-				}
-
-				case "claim": {
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "claim", error: "id required" },
-						};
-					}
-					const result = await claimTodoAssignment(
-						todosDir,
-						params.id,
-						lockOwner(ctx),
-						Boolean(params.force),
-					);
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "claim", error: result.error },
-						};
-					}
-					const updatedTodo = result as TodoRecord;
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(updatedTodo) }],
-						details: { action: "claim", todo: updatedTodo },
-					};
-				}
-
-				case "release": {
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "release", error: "id required" },
-						};
-					}
-					const result = await releaseTodoAssignment(
-						todosDir,
-						params.id,
-						lockOwner(ctx),
-						Boolean(params.force),
-					);
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "release", error: result.error },
-						};
-					}
-					const updatedTodo = result as TodoRecord;
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(updatedTodo) }],
-						details: { action: "release", todo: updatedTodo },
-					};
-				}
-
-				case "validate": {
-					const outcome = await validateTodos(todosDir, Boolean(params.repair));
-					const warning = await getTodoGitWarning(todosDir);
-					return {
-						content: [{ type: "text", text: withGitWarning(serializeValidateResult(outcome), warning) }],
-						details: {
-							action: "validate",
-							todos: outcome.todos,
-							issues: outcome.issues.length,
-							repaired: outcome.repaired,
-						warning,
-						},
-					};
-				}
-
-				case "delete": {
-					if (!params.id) {
-						return {
-							content: [{ type: "text", text: "Error: id required" }],
-							details: { action: "delete", error: "id required" },
-						};
-					}
-
-					const validated = validateTodoId(params.id);
-					if ("error" in validated) {
-						return {
-							content: [{ type: "text", text: validated.error }],
-							details: { action: "delete", error: validated.error },
-						};
-					}
-					const result = await deleteTodo(todosDir, validated.id, lockOwner(ctx), Boolean(params.force));
-					if (typeof result === "object" && "error" in result) {
-						return {
-							content: [{ type: "text", text: result.error }],
-							details: { action: "delete", error: result.error },
-						};
-					}
-
-					return {
-						content: [{ type: "text", text: serializeTodoForAgent(result as TodoRecord) }],
-						details: { action: "delete", todo: result as TodoRecord },
-					};
-				}
+			if (action === "list" || action === "list-all") {
+				// `list` hides closed work unless a status asks for it.
+				const status = params.status?.trim() || (action === "list" ? "open" : undefined);
+				const todos = selectTodos(await listTodos(todosDir), { ...params, status });
+				const warning = await getTodoGitWarning(todosDir);
+				const currentSessionId = ctx.sessionManager.getSessionId();
+				return reply(withWarning(serializeTodoList(todos), warning), { action, todos, currentSessionId, warning });
 			}
+
+			if (action === "validate") {
+				const outcome = await validateTodos(todosDir, Boolean(params.repair));
+				const warning = await getTodoGitWarning(todosDir);
+				return reply(withWarning(serializeValidateResult(outcome), warning), {
+					action,
+					todos: outcome.todos,
+					issues: outcome.issues.length,
+					repaired: outcome.repaired,
+					warning,
+				});
+			}
+
+			const result = await runRecordAction(todosDir, { ...params, action }, lockOwner(ctx));
+			if ("error" in result) return reply(result.error, { action, error: result.error });
+			return reply(JSON.stringify({ ...result, id: formatTodoId(result.id) }, null, 2), { action, todo: result });
 		},
 
 		renderCall(args, theme) {
-			const action = typeof args.action === "string" ? args.action : "";
-			const id = typeof args.id === "string" ? args.id : "";
-			const normalizedId = id ? normalizeTodoId(id) : "";
-			const title = typeof args.title === "string" ? args.title : "";
-			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", action);
-			if (normalizedId) {
-				text += " " + theme.fg("accent", formatTodoId(normalizedId));
-			}
-			if (title) {
-				text += " " + theme.fg("dim", `"${title}"`);
-			}
+			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", String(args.action ?? ""));
+			if (typeof args.id === "string" && args.id) text += " " + theme.fg("accent", formatTodoId(normalizeTodoId(args.id)));
+			if (typeof args.title === "string" && args.title) text += " " + theme.fg("dim", `"${args.title}"`);
 			return new Text(text, 0, 0);
 		},
 
 		renderResult(result, { expanded, isPartial }, theme) {
+			if (isPartial) return new Text(theme.fg("warning", "Processing..."), 0, 0);
 			const details = result.details as TodoToolDetails | undefined;
-			if (isPartial) {
-				return new Text(theme.fg("warning", "Processing..."), 0, 0);
-			}
-			if (!details) {
-				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
-			}
+			if (details?.error) return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
 
-			if (details.error) {
-				return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
-			}
-
-			if (details.action === "list" || details.action === "list-all") {
+			if (details && "todos" in details && details.action !== "validate") {
 				let text = renderTodoList(theme, details.todos, expanded, details.currentSessionId);
-				if (!expanded) {
-					const { closedTodos } = splitTodosByAssignment(details.todos);
-					if (closedTodos.length) {
-						text = appendExpandHint(theme, text);
-					}
-				}
-				return new Text(withGitWarning(text, details.warning && theme.fg("warning", details.warning)), 0, 0);
+				if (!expanded && splitTodosByAssignment(details.todos).closedTodos.length) text = expandHint(theme, text);
+				return new Text(withWarning(text, details.warning && theme.fg("warning", details.warning)), 0, 0);
 			}
 
-			if (!("todo" in details)) {
-				const text = result.content[0];
-				return new Text(text?.type === "text" ? text.text : "", 0, 0);
+			if (!details || !("todo" in details)) {
+				const content = result.content[0];
+				return new Text(content?.type === "text" ? content.text : "", 0, 0);
 			}
 
 			let text = renderTodoDetail(theme, details.todo, expanded);
-			const actionLabel =
-				details.action === "create"
-					? "Created"
-					: details.action === "update"
-						? "Updated"
-						: details.action === "append"
-							? "Appended to"
-							: details.action === "delete"
-								? "Deleted"
-								: details.action === "claim"
-									? "Claimed"
-									: details.action === "release"
-										? "Released"
-										: null;
-			if (actionLabel) {
-				const lines = text.split("\n");
-				lines[0] = theme.fg("success", "✓ ") + theme.fg("muted", `${actionLabel} `) + lines[0];
-				text = lines.join("\n");
-			}
-			if (!expanded) {
-				text = appendExpandHint(theme, text);
-			}
-			return new Text(text, 0, 0);
+			const label = ACTION_LABELS[details.action];
+			if (label) text = theme.fg("success", "✓ ") + theme.fg("muted", `${label} `) + text;
+			return new Text(expanded ? text : expandHint(theme, text), 0, 0);
 		},
 	});
 
@@ -1261,281 +609,126 @@ export default function todosExtension(pi: ExtensionAPI) {
 			const todosDir = getTodosDir(ctx.cwd);
 			const todos = await listTodos(todosDir);
 			const currentSessionId = ctx.sessionManager.getSessionId();
-			const searchTerm = (args ?? "").trim();
-
 			const warning = await getTodoGitWarning(todosDir);
 			if (ctx.mode !== "tui") {
-				console.log(withGitWarning(formatTodoList(todos), warning));
+				console.log(withWarning(renderTodoList(plainTheme, todos, true), warning));
 				return;
 			}
 			if (warning) ctx.ui.notify(warning, "warning");
 
 			let nextPrompt: string | null = null;
-			const rootTui: { current: TUI | null } = { current: null };
 			await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-				rootTui.current = tui;
-				let selector: TodoSelectorComponent | null = null;
-				let actionMenu: TodoActionMenuComponent | null = null;
-				let deleteConfirm: TodoDeleteConfirmComponent | null = null;
-				let activeComponent:
-					| {
-							render: (width: number) => readonly string[];
-							invalidate: () => void;
-							handleInput?: (data: string) => void;
-							focused?: boolean;
-						}
-					| null = null;
-				let wrapperFocused = false;
-
-				const setActiveComponent = (
-					component:
-						| {
-								render: (width: number) => readonly string[];
-								invalidate: () => void;
-								handleInput?: (data: string) => void;
-								focused?: boolean;
-							}
-						| null,
-				) => {
-					if (activeComponent && "focused" in activeComponent) {
-						activeComponent.focused = false;
-					}
-					activeComponent = component;
-					if (activeComponent && "focused" in activeComponent) {
-						activeComponent.focused = wrapperFocused;
-					}
+				let active: (Component & Partial<Focusable>) | null = null;
+				let focused = false;
+				const show = (component: Component & Partial<Focusable>) => {
+					if (active) active.focused = false;
+					active = component;
+					active.focused = focused;
 					tui.requestRender();
 				};
 
-				const copyTodoPathToClipboard = (todoId: string) => {
-					const filePath = getTodoPath(todosDir, todoId);
-					const absolutePath = path.resolve(filePath);
-					try {
-						copyToClipboard(absolutePath);
-						ctx.ui.notify(`Copied ${absolutePath} to clipboard`, "info");
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						ctx.ui.notify(message, "error");
-					}
+				const finish = (todo: TodoFrontMatter, action: "work" | "refine") => {
+					nextPrompt = action === "refine" ? refinePrompt(todo) : workPrompt(todo);
+					done();
 				};
 
-				const copyTodoTextToClipboard = (record: TodoRecord) => {
-					const title = record.title || "(untitled)";
-					const body = record.body?.trim() || "";
-					const text = body ? `# ${title}\n\n${body}` : `# ${title}`;
+				const copy = (text: string, message: string) => {
 					try {
 						copyToClipboard(text);
-						ctx.ui.notify("Copied todo text to clipboard", "info");
+						ctx.ui.notify(message, "info");
 					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						ctx.ui.notify(message, "error");
+						ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+					}
+					show(selector);
+				};
+
+				const apply = async (operation: Promise<TodoResult>, message: string) => {
+					const result = await operation;
+					if ("error" in result) ctx.ui.notify(result.error, "error");
+					else {
+						selector.setTodos(await listTodos(todosDir));
+						ctx.ui.notify(message, "info");
+					}
+					show(selector);
+				};
+
+				const onMenuAction = async (record: TodoRecord, action: TodoMenuAction, menu: MenuComponent) => {
+					const id = formatTodoId(record.id);
+					const owner = lockOwner(ctx);
+					switch (action) {
+						case "work":
+						case "refine":
+							return finish(record, action);
+						case "view": {
+							const choice = await ctx.ui.custom<"back" | "work">(
+								(overlayTui, overlayTheme, overlayKeybindings, overlayDone) =>
+									new TodoDetailOverlayComponent(overlayTui, overlayTheme, overlayKeybindings, record, overlayDone),
+								{ overlay: true, overlayOptions: { width: "80%", maxHeight: "80%", anchor: "center" } },
+							);
+							return choice === "work" ? finish(record, "work") : show(menu);
+						}
+						case "copyPath": {
+							const absolute = path.resolve(getTodoPath(todosDir, record.id));
+							return copy(absolute, `Copied ${absolute} to clipboard`);
+						}
+						case "copyText": {
+							const body = record.body?.trim();
+							return copy(body ? `# ${todoTitle(record)}\n\n${body}` : `# ${todoTitle(record)}`, "Copied todo text to clipboard");
+						}
+						case "release":
+							return apply(releaseTodoAssignment(todosDir, record.id, owner, true), `Released todo ${id}`);
+						case "close":
+						case "reopen": {
+							const status = action === "close" ? "closed" : "open";
+							return apply(updateTodo(todosDir, record.id, { status }, owner, true), `${action === "close" ? "Closed" : "Reopened"} todo ${id}`);
+						}
+						case "delete": {
+							const options = [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }];
+							return show(new MenuComponent(theme, `Move todo ${id} to .trash?`, options, (value) => {
+								if (value === "yes") void apply(deleteTodo(todosDir, record.id, owner), `Deleted todo ${id}`);
+								else show(menu);
+							}, () => show(menu)));
+						}
 					}
 				};
 
-				const resolveTodoRecord = (todo: TodoFrontMatter): TodoRecord | null => {
-					const filePath = getTodoPath(todosDir, todo.id);
-					const record = ensureTodoExists(filePath, todo.id);
+				const showMenu = (todo: TodoFrontMatter) => {
+					const record = getTodo(todosDir, todo.id);
 					if (!record) {
 						ctx.ui.notify(`Todo ${formatTodoId(todo.id)} not found`, "error");
-						return null;
-					}
-					return record;
-				};
-
-				const openTodoOverlay = async (record: TodoRecord): Promise<TodoOverlayAction> => {
-					const action = await ctx.ui.custom<TodoOverlayAction>(
-						(overlayTui, overlayTheme, overlayKeybindings, overlayDone) =>
-							new TodoDetailOverlayComponent(
-								overlayTui,
-								overlayTheme,
-								overlayKeybindings,
-								record,
-								overlayDone,
-							),
-						{
-							overlay: true,
-							overlayOptions: { width: "80%", maxHeight: "80%", anchor: "center" },
-						},
-					);
-
-					return action ?? "back";
-				};
-
-				const applyTodoAction = async (
-					record: TodoRecord,
-					action: TodoMenuAction,
-				): Promise<"stay" | "exit"> => {
-					if (action === "refine") {
-						const title = record.title || "(untitled)";
-						nextPrompt = buildRefinePrompt(record.id, title);
-						done();
-						return "exit";
-					}
-					if (action === "work") {
-						const title = record.title || "(untitled)";
-						nextPrompt = `work on todo ${formatTodoId(record.id)} "${title}"`;
-						done();
-						return "exit";
-					}
-					if (action === "view") {
-						return "stay";
-					}
-					if (action === "copyPath") {
-						copyTodoPathToClipboard(record.id);
-						return "stay";
-					}
-					if (action === "copyText") {
-						copyTodoTextToClipboard(record);
-						return "stay";
-					}
-
-					if (action === "release") {
-						const result = await releaseTodoAssignment(todosDir, record.id, lockOwner(ctx), true);
-						if ("error" in result) {
-							ctx.ui.notify(result.error, "error");
-							return "stay";
-						}
-						const updatedTodos = await listTodos(todosDir);
-						selector?.setTodos(updatedTodos);
-						ctx.ui.notify(`Released todo ${formatTodoId(record.id)}`, "info");
-						return "stay";
-					}
-
-					if (action === "delete") {
-						const result = await deleteTodo(todosDir, record.id, lockOwner(ctx));
-						if ("error" in result) {
-							ctx.ui.notify(result.error, "error");
-							return "stay";
-						}
-						const updatedTodos = await listTodos(todosDir);
-						selector?.setTodos(updatedTodos);
-						ctx.ui.notify(`Deleted todo ${formatTodoId(record.id)}`, "info");
-						return "stay";
-					}
-
-					const nextStatus = action === "close" ? "closed" : "open";
-					const result = await updateTodoStatus(todosDir, record.id, nextStatus, lockOwner(ctx), true);
-					if ("error" in result) {
-						ctx.ui.notify(result.error, "error");
-						return "stay";
-					}
-
-					const updatedTodos = await listTodos(todosDir);
-					selector?.setTodos(updatedTodos);
-					ctx.ui.notify(
-						`${action === "close" ? "Closed" : "Reopened"} todo ${formatTodoId(record.id)}`,
-						"info",
-					);
-					return "stay";
-				};
-
-				const handleActionSelection = async (record: TodoRecord, action: TodoMenuAction) => {
-					if (action === "view") {
-						const overlayAction = await openTodoOverlay(record);
-						if (overlayAction === "work") {
-							await applyTodoAction(record, "work");
-							return;
-						}
-						if (actionMenu) {
-							setActiveComponent(actionMenu);
-						}
 						return;
 					}
-
-					if (action === "delete") {
-						const message = `Delete todo ${formatTodoId(record.id)}? This cannot be undone.`;
-						deleteConfirm = new TodoDeleteConfirmComponent(theme, message, (confirmed) => {
-							if (!confirmed) {
-								setActiveComponent(actionMenu);
-								return;
-							}
-							void (async () => {
-								await applyTodoAction(record, "delete");
-								setActiveComponent(selector);
-							})();
-						});
-						setActiveComponent(deleteConfirm);
-						return;
-					}
-
-					const result = await applyTodoAction(record, action);
-					if (result === "stay") {
-						setActiveComponent(selector);
-					}
-				};
-
-				const showActionMenu = (todo: TodoFrontMatter | TodoRecord) => {
-					const record = "body" in todo ? todo : resolveTodoRecord(todo);
-					if (!record) return;
-					actionMenu = new TodoActionMenuComponent(
+					const title = `Actions for ${formatTodoId(record.id)} "${todoTitle(record)}"`;
+					const menu: MenuComponent = new MenuComponent(
 						theme,
-						record,
-						(action) => {
-							void handleActionSelection(record, action);
-						},
-						() => {
-							setActiveComponent(selector);
-						},
+						title,
+						todoMenuOptions(record),
+						(value) => void onMenuAction(record, value as TodoMenuAction, menu),
+						() => show(selector),
 					);
-					setActiveComponent(actionMenu);
+					show(menu);
 				};
 
-				const handleSelect = (todo: TodoFrontMatter) => {
-					showActionMenu(todo);
-				};
-
-				selector = new TodoSelectorComponent(
-					tui,
-					theme,
-					keybindings,
-					todos,
-					(todo) => {
-						void handleSelect(todo);
-					},
-					() => done(),
-					searchTerm || undefined,
-					currentSessionId,
-					(todo, action) => {
-						const title = todo.title || "(untitled)";
-						nextPrompt =
-							action === "refine"
-								? buildRefinePrompt(todo.id, title)
-								: `work on todo ${formatTodoId(todo.id)} "${title}"`;
-						done();
-					},
+				const selector = new TodoSelectorComponent(
+					tui, theme, keybindings, todos, currentSessionId, (args ?? "").trim(), showMenu, finish, () => done(),
 				);
+				show(selector);
 
-				setActiveComponent(selector);
-
-				const rootComponent = {
+				return {
 					get focused() {
-						return wrapperFocused;
+						return focused;
 					},
 					set focused(value: boolean) {
-						wrapperFocused = value;
-						if (activeComponent && "focused" in activeComponent) {
-							activeComponent.focused = value;
-						}
+						focused = value;
+						if (active) active.focused = value;
 					},
-					render(width: number) {
-						return activeComponent ? activeComponent.render(width) : [];
-					},
-					invalidate() {
-						activeComponent?.invalidate();
-					},
-					handleInput(data: string) {
-						activeComponent?.handleInput?.(data);
-					},
+					render: (width: number) => active?.render(width) ?? [],
+					invalidate: () => active?.invalidate(),
+					handleInput: (data: string) => active?.handleInput?.(data),
 				};
-
-				return rootComponent;
 			});
 
-			if (nextPrompt) {
-				ctx.ui.setEditorText(nextPrompt);
-				rootTui.current?.requestRender();
-			}
+			if (nextPrompt) ctx.ui.setEditorText(nextPrompt);
 		},
 	});
-
 }
