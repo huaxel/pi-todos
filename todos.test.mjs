@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, updateTodo } from "./project-todo/store.mts";
+import { acquireLock, claimTodoAssignment, updateTodo } from "./project-todo/store.mts";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
@@ -91,6 +91,12 @@ r = await run({ action: "delete", id: aId });
 assert(r.details.error?.includes("assigned to session"), "delete refuses another session's claim");
 r = await run({ action: "claim", id: aId, force: true });
 assert(!r.details.error && r.details.todo.assigned_to_session === "test-session", "original session force reclaims");
+// Without a session, a bad input still reports the real problem rather than the
+// missing identity.
+const badIdClaim = await claimTodoAssignment(td, "not-an-id", {});
+assert("error" in badIdClaim && badIdClaim.error.includes("Invalid todo id"), "claim with no session still reports an invalid id");
+const missingClaim = await claimTodoAssignment(td, "ffffffff", {});
+assert("error" in missingClaim && missingClaim.error.includes("not found"), "claim with no session still reports a missing todo");
 
 const old = Date.now() - 40 * 60 * 1000;
 const lockPath = path.join(td, aId + ".lock");
@@ -542,7 +548,17 @@ await gitTest("GC is off by default for indexed todos, but explicit settings win
   const gcReadme = path.join(dir, "README.md");
   writeFileSync(gcReadme, oldClosed);
   await startIn(cwd);
-  check(!existsSync(file) && existsSync(path.join(dir, ".trash", "deadbeef.md")), "explicit gc:true still moves old closed todos to trash");
+  // The first sweep already trashed a copy of this id, so a second one is added
+  // rather than overwriting it (the old code reused the name and lost the first).
+  const trashed = readdirSync(path.join(dir, ".trash")).filter((entry) => entry.startsWith("deadbeef"));
+  check(!existsSync(file) && trashed.length === 2, "explicit gc:true still moves old closed todos to trash");
+  // Restoring a trashed todo and closing it again must not clobber the older copy.
+  writeFileSync(path.join(dir, ".trash", "deadbeef-1000.md"), "older copy");
+  writeFileSync(file, oldClosed);
+  await startIn(cwd);
+  const copies = readdirSync(path.join(dir, ".trash")).filter((entry) => entry.startsWith("deadbeef"));
+  check(copies.length === 4 && existsSync(path.join(dir, ".trash", "deadbeef-1000.md")), "GC keeps an older trashed copy of the same id");
+  check(readFileSync(path.join(dir, ".trash", "deadbeef-1000.md"), "utf8") === "older copy", "GC does not overwrite a trashed copy");
   check(existsSync(gcReadme) && !existsSync(path.join(dir, ".trash", "README.md")), "GC ignores non-todo markdown files");
 });
 if (gitFailures) process.exit(1);

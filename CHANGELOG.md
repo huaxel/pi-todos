@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Garbage collection names trashed files the way `delete` does (`<id>-<timestamp>.md`), so collecting a todo whose earlier copy already sits in `.trash/` no longer overwrites that copy.
+- `claim` with no session id now reports an invalid id or a missing todo instead of asking for a session first.
+
 ## [0.6.0] - 2026-12-12
 
 ### Changed

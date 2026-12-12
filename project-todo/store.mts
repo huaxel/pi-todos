@@ -623,10 +623,11 @@ export async function claimTodoAssignment(
 	owner: TodoLockOwner,
 	force = false,
 ): Promise<TodoResult> {
-	const session = owner.session;
-	// Assigning no session would silently unassign, so refuse instead.
-	if (!session) return { error: `Todo ${displayTodoId(id)} needs a session id to be claimed` };
+	// Assigning no session would silently unassign, so refuse instead. The check
+	// runs after the id and existence checks, so a bad id still reports as bad.
 	return mutateTodo(todosDir, id, owner, force, async (todo, filePath) => {
+		const session = owner.session;
+		if (!session) return { error: `Todo ${formatTodoId(todo.id)} needs a session id to be claimed` };
 		if (isTodoClosed(todo.status)) return { error: `Todo ${formatTodoId(todo.id)} is closed` };
 		if (assignedElsewhere(todo, owner, force)) {
 			return { error: `Todo ${formatTodoId(todo.id)} is already assigned to session ${todo.assigned_to_session}. Use force to override.` };
@@ -698,7 +699,9 @@ export async function collectGarbage(todosDir: string, owner: TodoLockOwner): Pr
 			if (!collectable(getTodo(todosDir, id))) return;
 			try {
 				await fs.mkdir(trashDir, { recursive: true });
-				await fs.rename(getTodoPath(todosDir, id), path.join(trashDir, `${id}.md`));
+				// Same name shape as `deleteTodo`, so collecting a todo whose older
+				// copy is already trashed cannot overwrite that copy.
+				await fs.rename(getTodoPath(todosDir, id), path.join(trashDir, `${id}-${Date.now()}.md`));
 			} catch {
 				failures += 1;
 			}
