@@ -344,6 +344,18 @@ assert(repairedFieldTodo.status === "open" && repairedFieldTodo.due === undefine
 assert(standalone("validate").status === 0, "repaired field values validate clean");
 assert(standalone("delete", `TODO-${fieldBadId}`).status === 0, "field fixture cleaned up");
 
+// A stale lock in the CLI names the flag that actually resolves it.
+const staleAdd = standalone("add", "Stale lock fixture");
+const staleId = staleAdd.stdout.trim();
+const staleLock = path.join(td, `${staleId.slice("TODO-".length)}.lock`);
+writeFileSync(staleLock, JSON.stringify({ id: staleId, pid: 999, token: "old", session: "old" }));
+const oldLockTime = new Date(Date.now() - 40 * 60 * 1000);
+utimesSync(staleLock, oldLockTime, oldLockTime);
+const staleBlocked = standalone("update", staleId, "--title", "blocked");
+assert(staleBlocked.status !== 0 && /--force/.test(staleBlocked.stderr) && !/interactive/.test(staleBlocked.stderr), "CLI stale-lock error points at --force, not interactive mode");
+assert(standalone("update", staleId, "--title", "stolen", "--force").status === 0, "CLI --force steals a stale lock");
+assert(standalone("delete", staleId, "--force").status === 0, "stale-lock fixture cleaned up");
+
 // The release-notes gate itself enforces the word budget and selects a version.
 const notesDir = mkdtempSync(path.join(tmpdir(), "release-notes-"));
 const notesScript = path.join(packageDir, "scripts", "check-release-notes.mjs");

@@ -437,8 +437,15 @@ async function removeLockIfMatches(
 		await fs.unlink(movedPath).catch(() => undefined);
 		return;
 	}
-	// The path changed between inspection and rename. Restore the unexpected lock.
-	await fs.rename(movedPath, lockPath).catch(() => undefined);
+	// The path changed between inspection and rename. Restore the unexpected lock
+	// only if the path is still free: `link` fails with EEXIST rather than
+	// overwriting a lock another process acquired in the meantime.
+	try {
+		await fs.link(movedPath, lockPath);
+	} catch {
+		// Another lock owns the path now; drop the displaced copy instead of clobbering it.
+	}
+	await fs.unlink(movedPath).catch(() => undefined);
 }
 
 export async function acquireLock(
@@ -480,7 +487,7 @@ export async function acquireLock(
 			return { error: `Todo ${displayId} is locked${holder}. Try again later.` };
 		}
 		if (!stealStale) {
-			if (!owner.confirm) return { error: `Todo ${displayId} lock is stale; rerun in interactive mode to steal it.` };
+			if (!owner.confirm) return { error: `Todo ${displayId} lock is stale; rerun with --force to steal it.` };
 			if (!(await owner.confirm("Todo locked", `Todo ${displayId} appears locked. Steal the lock?`))) {
 				return { error: `Todo ${displayId} remains locked.` };
 			}
@@ -702,7 +709,7 @@ export async function collectGarbage(todosDir: string, owner: TodoLockOwner): Pr
 	// Check before locking so open or recent todos are never contended, then
 	// re-check under the lock in case another session reopened one meanwhile.
 	await Promise.all((await listTodos(todosDir)).filter(collectable).map(async ({ id }) => {
-		await withTodoLock(todosDir, id, owner, async () => {
+		const outcome = await withTodoLock(todosDir, id, owner, async () => {
 			if (!collectable(getTodo(todosDir, id))) return;
 			try {
 				await fs.mkdir(trashDir, { recursive: true });
@@ -713,6 +720,7 @@ export async function collectGarbage(todosDir: string, owner: TodoLockOwner): Pr
 				failures += 1;
 			}
 		}, true);
+		if (outcome && typeof outcome === "object" && "error" in outcome) failures += 1;
 	}));
 	return failures;
 }
