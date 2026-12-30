@@ -329,6 +329,20 @@ const repairBackups = readdirSync(path.join(td, ".trash", "backups")).filter(ent
 assert(repairBackups.length === 1, "validate --repair keeps the original in .trash/backups");
 assert(standalone("validate").status === 0, "a repaired backlog validates clean");
 
+// The release-notes gate itself enforces the word budget and selects a version.
+const notesDir = mkdtempSync(path.join(tmpdir(), "release-notes-"));
+const notesScript = path.join(packageDir, "scripts", "check-release-notes.mjs");
+const longBody = Array.from({ length: 210 }, () => "word").join(" ");
+const overBudget = `## [1.0.0] - 2026-01-01\n\n${longBody}\n`;
+writeFileSync(path.join(notesDir, "CHANGELOG.md"), overBudget);
+const notesFail = spawnSync(process.execPath, [notesScript, "1.0.0"], { cwd: notesDir, encoding: "utf8" });
+assert(notesFail.status === 1 && /over the 200-word limit/.test(notesFail.stderr), "release-notes gate rejects an over-budget section");
+const notesOkText = `## [1.0.0] - 2026-01-01\n\n### Fixed\n\n- Short note.\n\n## [0.9.0] - 2025-12-01\n\n${longBody}\n`;
+writeFileSync(path.join(notesDir, "CHANGELOG.md"), notesOkText);
+assert(spawnSync(process.execPath, [notesScript, "1.0.0"], { cwd: notesDir, encoding: "utf8" }).status === 0, "release-notes gate accepts a short section even when another section is long");
+assert(spawnSync(process.execPath, [notesScript, "0.9.0"], { cwd: notesDir, encoding: "utf8" }).status === 1, "release-notes gate checks the named version");
+rmSync(notesDir, { recursive: true, force: true });
+
 // --- CLI search ------------------------------------------------------------
 const searchAdd = standalone("add", "Searchable widget", "--tag", "parityquery", "--due", "2027-03-04");
 assert(searchAdd.status === 0, `CLI add for search: ${searchAdd.stderr}`);

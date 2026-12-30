@@ -41,6 +41,7 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "node todos.test.mjs && node properties.test.mjs",
     "typecheck": "tsc --noEmit --strict --module nodenext --target esnext --skipLibCheck --allowImportingTsExtensions extensions/todos.ts project-todo/cli.mts",
+    "check:release-notes": "node scripts/check-release-notes.mjs",
     "prepublishOnly": "npm run typecheck && npm test",
     "prepack": "npm run build"
   },

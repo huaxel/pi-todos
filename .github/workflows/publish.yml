@@ -31,6 +31,13 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Check release notes
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            node scripts/check-release-notes.mjs "${GITHUB_REF_NAME#v}"
+          else
+            npm run check:release-notes
+          fi
       # Packs the tarball and loads it, so a `files` entry that drops a module
       # fails here rather than after a user installs it.
       - run: node scripts/verify-tarball.mjs

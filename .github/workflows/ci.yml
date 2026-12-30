@@ -27,6 +27,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run check:release-notes
       - name: Load the packed artifact (files whitelist check)
         run: node scripts/verify-tarball.mjs
       - name: Dependency advisories (high or critical block)
