@@ -52,6 +52,7 @@ import {
 	listTodos,
 	normalizeTodoId,
 	releaseTodoAssignment,
+	sanitizeText,
 	searchTodos,
 	selectTodos,
 	serializeValidateResult,
@@ -116,7 +117,7 @@ function withWarning(text: string, warning: string | undefined): string {
 }
 
 function todoTitle(todo: TodoFrontMatter): string {
-	return todo.title || "(untitled)";
+	return sanitizeText(todo.title) || "(untitled)";
 }
 
 function workPrompt(todo: TodoFrontMatter): string {
@@ -136,12 +137,12 @@ function refinePrompt(todo: TodoFrontMatter): string {
 function renderAssignment(theme: Theme, todo: TodoFrontMatter, currentSessionId?: string): string {
 	if (!todo.assigned_to_session) return "";
 	const isCurrent = todo.assigned_to_session === currentSessionId;
-	return theme.fg(isCurrent ? "success" : "dim", ` (assigned: ${todo.assigned_to_session}${isCurrent ? ", current" : ""})`);
+	return theme.fg(isCurrent ? "success" : "dim", ` (assigned: ${sanitizeText(todo.assigned_to_session)}${isCurrent ? ", current" : ""})`);
 }
 
 function renderTodoHeading(theme: Theme, todo: TodoFrontMatter, currentSessionId?: string): string {
-	const tagText = todo.tags.length ? theme.fg("dim", ` [${todo.tags.join(", ")}]`) : "";
-	const dueText = todo.due ? theme.fg("warning", ` [due ${todo.due.slice(0, 10)}]`) : "";
+	const tagText = todo.tags.length ? theme.fg("dim", ` [${todo.tags.map(sanitizeText).join(", ")}]`) : "";
+	const dueText = todo.due ? theme.fg("warning", ` [due ${sanitizeText(todo.due).slice(0, 10)}]`) : "";
 	return (
 		theme.fg("accent", formatTodoId(todo.id)) +
 		" " +
@@ -317,13 +318,9 @@ class TodoSelectorComponent extends Container implements Focusable {
 			const closed = isTodoClosed(todo.status);
 			const line =
 				(selected ? theme.fg("accent", "→ ") : "  ") +
-				theme.fg("accent", formatTodoId(todo.id)) +
+				renderTodoHeading(theme, todo, this.currentSessionId) +
 				" " +
-				theme.fg(selected ? "accent" : closed ? "dim" : "text", todoTitle(todo)) +
-				theme.fg("muted", todo.tags.length ? ` [${todo.tags.join(", ")}]` : "") +
-				renderAssignment(theme, todo, this.currentSessionId) +
-				" " +
-				theme.fg(closed ? "dim" : "success", `(${todo.status})`);
+				theme.fg(closed ? "dim" : "success", `(${sanitizeText(todo.status)})`);
 			this.listContainer.addChild(new Text(line, 0, 0));
 		}
 		if (start > 0 || end < todos.length) {
@@ -689,7 +686,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 						case "delete": {
 							const options = [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }];
 							return show(new MenuComponent(theme, `Move todo ${id} to .trash?`, options, (value) => {
-								if (value === "yes") void apply(deleteTodo(todosDir, record.id, owner), `Deleted todo ${id}`);
+								if (value === "yes") void apply(deleteTodo(todosDir, record.id, owner, true), `Deleted todo ${id}`);
 								else show(menu);
 							}, () => show(menu)));
 						}

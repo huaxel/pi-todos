@@ -10,6 +10,7 @@ import {
 	getTodoGitWarning,
 	getTodosDir,
 	listTodos,
+	sanitizeText,
 	releaseTodoAssignment,
 	selectTodos,
 	serializeValidateResult,
@@ -94,10 +95,6 @@ function owner(): TodoLockOwner {
 	return { session: `cli:${user}@${hostname()}` };
 }
 
-function plain(text: string): string {
-	return text.replace(/[\p{Cc}\p{Cf}]/gu, " ");
-}
-
 function parseLimit(raw: string | undefined): number | undefined {
 	if (raw === undefined) return undefined;
 	if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`--limit must be a positive integer, got ${raw}`);
@@ -139,7 +136,7 @@ async function main([command, ...rest]: string[]) {
 			if (warning) console.error(warning);
 			if (parsed.has("json")) console.log(JSON.stringify(todos, null, 2));
 			else if (!todos.length) console.log("No todos.");
-			else for (const todo of todos) console.log(`${formatTodoId(todo.id)}  ${plain(todo.status)}  ${plain(todo.title)}${todo.assigned_to_session ? "  (claimed)" : ""}`);
+			else for (const todo of todos) console.log(`${formatTodoId(todo.id)}  ${sanitizeText(todo.status)}  ${sanitizeText(todo.title)}${todo.assigned_to_session ? "  (claimed)" : ""}`);
 			return;
 		}
 		case "show": {

@@ -15,6 +15,11 @@ const runGit = promisify(execFile);
 export const TODO_STATUSES = ["open", "in_progress", "blocked", "closed"] as const;
 const STATUS_ALIASES: Record<string, string> = { done: "closed" };
 
+/** Strip terminal control characters from text headed for a terminal. */
+export function sanitizeText(text: string): string {
+	return text.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+}
+
 /** `done` is accepted as an alias and stored as its canonical state, `closed`. */
 export function normalizeTodoStatus(status: string): string {
 	const value = status.trim().toLowerCase();
