@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0] - 2026-12-30
+
+### Changed
+
+- `done` is stored as `closed`, and `list --status done` returns the closed group instead of an empty list.
+- `validate` checks statuses and due dates as well as front matter, and `--repair` resets an invalid status to `open` and clears an invalid due date.
+- `project-todo` rejects invalid `--limit` values and value flags followed by another flag.
+- CLI and TUI output strip terminal control characters, and the `/todos` selector shows due dates.
+- `/todos` delete passes `--force` after confirmation, and stale-lock errors point CLI users at `--force`.
+
+### Fixed
+
+- Lock restore cannot overwrite a lock acquired in the meantime, and garbage collection counts todos it could not move.
+- CI and publish run `npm run check:release-notes` instead of relying on the opt-in pre-push hook.
+
 ## [0.6.1] - 2026-12-12
 
 ### Fixed
