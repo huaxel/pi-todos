@@ -308,6 +308,9 @@ await run({ action: "update", id: cliId, status: "open" });
 const limited = standalone("list", "--limit", "1", "--json");
 assert(limited.status === 0 && JSON.parse(limited.stdout).length === 1, "CLI list --limit caps the result");
 assert(standalone("list", "--status", "closed", "--json").status === 0, "CLI list --status closed is accepted");
+const badLimit = standalone("list", "--limit", "abc");
+assert(badLimit.status !== 0 && /--limit must be a positive integer/.test(badLimit.stderr), "CLI rejects an invalid --limit");
+assert(standalone("list", "--limit", "0").status !== 0, "CLI rejects --limit 0");
 const unknownFlag = standalone("list", "--bogus");
 assert(unknownFlag.status !== 0 && unknownFlag.stderr.includes("unknown flag"), "CLI rejects an unknown flag");
 const unknownEqualsFlag = standalone("list", "--bogus=1");
@@ -317,6 +320,9 @@ assert(boolEqualsFlag.status !== 0 && boolEqualsFlag.stderr.includes("does not t
 const emptyEqualsFlag = standalone("list", "--=1");
 assert(emptyEqualsFlag.status !== 0 && emptyEqualsFlag.stderr.includes("unknown flag"), "CLI rejects an empty --=value flag");
 assert(standalone("list", "--status=closed", "--json").status === 0, "CLI accepts --value-flag=value");
+const swallowedFlag = standalone("update", cliId, "--title", "--force");
+assert(swallowedFlag.status !== 0 && /needs a value/.test(swallowedFlag.stderr), "CLI does not swallow a following flag as a value");
+assert((await run({ action: "get", id: cliId })).details.todo.title !== "--force", "swallowed flag left the todo unchanged");
 const missingTitle = standalone("add");
 assert(missingTitle.status !== 0 && /needs a title/.test(missingTitle.stderr), "CLI add without a title explains itself");
 

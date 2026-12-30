@@ -74,6 +74,7 @@ function parse(argv: string[]): Parsed {
 		if (!VALUE_FLAGS.has(body)) throw new Error(`unknown flag --${body}\n\n${usage}`);
 		const value = argv[index + 1];
 		if (value === undefined) throw new Error(`--${body} needs a value`);
+		if (value.startsWith("--")) throw new Error(`--${body} needs a value before --${value.slice(2)} (use --${body}=<value> for values starting with --)`);
 		add(body, value);
 		index += 1;
 	}
@@ -95,6 +96,12 @@ function owner(): TodoLockOwner {
 
 function plain(text: string): string {
 	return text.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+}
+
+function parseLimit(raw: string | undefined): number | undefined {
+	if (raw === undefined) return undefined;
+	if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`--limit must be a positive integer, got ${raw}`);
+	return Number(raw);
 }
 
 function checkedId(arg: string | undefined) {
@@ -126,7 +133,7 @@ async function main([command, ...rest]: string[]) {
 				status: parsed.value("status")?.trim() || (parsed.has("all") ? undefined : "open"),
 				tag: parsed.value("tag"),
 				query: parsed.value("query"),
-				limit: Number(parsed.value("limit")) || undefined,
+				limit: parseLimit(parsed.value("limit")),
 			});
 			const warning = await getTodoGitWarning(dir);
 			if (warning) console.error(warning);
