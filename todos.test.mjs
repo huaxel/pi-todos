@@ -60,7 +60,9 @@ assert(r.details.todos.length === 1 && r.details.todos.every((todo) => todo.stat
 r = await run({ action: "create", title: "Bad status", status: "bogus" });
 assert(r.details.error?.includes("Invalid status"), "invalid status rejected");
 const normalizedStatus = await run({ action: "create", title: "Normalized status", status: " Done " });
-assert(normalizedStatus.details.todo.status === "done", "status is normalized before storage");
+assert(normalizedStatus.details.todo.status === "closed", "done is normalized to closed before storage");
+const doneFiltered = await run({ action: "list", status: "done" });
+assert(doneFiltered.details.todos.some((todo) => todo.id === normalizedStatus.details.todo.id), "status=done is an alias for the closed group");
 r = await run({ action: "create", title: "Bad date", due: "2026-99-44" });
 assert(r.details.error?.includes("Invalid due date"), "invalid due date rejected");
 r = await run({ action: "create", title: "Impossible date", due: "2026-02-30" });
@@ -328,6 +330,19 @@ assert(readFileSync(malformed, "utf8").startsWith("{"), "validate --repair rewro
 const repairBackups = readdirSync(path.join(td, ".trash", "backups")).filter(entry => entry.startsWith("badc0de1"));
 assert(repairBackups.length === 1, "validate --repair keeps the original in .trash/backups");
 assert(standalone("validate").status === 0, "a repaired backlog validates clean");
+
+// Field invariants are part of validation, not only write-time checks.
+const fieldBadId = "badf00d1";
+const fieldBadPath = path.join(td, `${fieldBadId}.md`);
+writeFileSync(fieldBadPath, '{"id":"badf00d1","title":"Bad fields","status":"bogus","due":"not-a-date","created_at":"2026-01-01T00:00:00Z"}\n');
+const invalidFields = standalone("validate");
+assert(invalidFields.status === 1 && /Invalid status/.test(invalidFields.stdout), "validate reports invalid status and due fields");
+const repairedFields = standalone("validate", "--repair");
+assert(repairedFields.status === 0, `validate --repair fixes invalid fields: ${repairedFields.stderr}`);
+const repairedFieldTodo = JSON.parse(standalone("show", `TODO-${fieldBadId}`).stdout);
+assert(repairedFieldTodo.status === "open" && repairedFieldTodo.due === undefined, "repaired invalid fields fall back to open and no due date");
+assert(standalone("validate").status === 0, "repaired field values validate clean");
+assert(standalone("delete", `TODO-${fieldBadId}`).status === 0, "field fixture cleaned up");
 
 // The release-notes gate itself enforces the word budget and selects a version.
 const notesDir = mkdtempSync(path.join(tmpdir(), "release-notes-"));

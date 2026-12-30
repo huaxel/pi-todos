@@ -12,7 +12,14 @@ const LOCAL_IGNORE_RULES = ["*.lock", "settings.json", ".trash/"];
 const DEFAULT_GC_DAYS = 7;
 const LOCK_TTL_MS = 30 * 60 * 1000;
 const runGit = promisify(execFile);
-export const TODO_STATUSES = ["open", "in_progress", "blocked", "closed", "done"] as const;
+export const TODO_STATUSES = ["open", "in_progress", "blocked", "closed"] as const;
+const STATUS_ALIASES: Record<string, string> = { done: "closed" };
+
+/** `done` is accepted as an alias and stored as its canonical state, `closed`. */
+export function normalizeTodoStatus(status: string): string {
+	const value = status.trim().toLowerCase();
+	return STATUS_ALIASES[value] ?? value;
+}
 
 export interface TodoFrontMatter {
 	id: string;
@@ -74,8 +81,8 @@ export function isTodoClosed(status: string): boolean {
 }
 
 export function validateTodoFields(params: { status?: string; due?: string }): string | null {
-	if (params.status !== undefined && !(TODO_STATUSES as readonly string[]).includes(params.status.trim().toLowerCase())) {
-		return `Invalid status: ${params.status}. Use open, in_progress, blocked, closed, or done.`;
+	if (params.status !== undefined && !(TODO_STATUSES as readonly string[]).includes(normalizeTodoStatus(params.status))) {
+		return `Invalid status: ${params.status}. Use open, in_progress, blocked, or closed.`;
 	}
 	if (params.due) {
 		// Date.parse rolls 2026-02-30 over to March, so also check the calendar date survives.
@@ -126,10 +133,10 @@ export interface TodoFilter {
 /** Status (`open`/`closed` are groups, anything else exact), tag, fuzzy query, then limit. */
 export function selectTodos(todos: TodoFrontMatter[], filter: TodoFilter = {}): TodoFrontMatter[] {
 	let filtered = todos;
-	const status = filter.status?.trim().toLowerCase();
+	const status = normalizeTodoStatus(filter.status ?? "");
 	if (status) {
 		filtered = filtered.filter((todo) => {
-			const value = todo.status.toLowerCase();
+			const value = todo.status.trim().toLowerCase();
 			if (status === "open") return !isTodoClosed(value);
 			if (status === "closed") return isTodoClosed(value);
 			return value === status;
@@ -553,7 +560,7 @@ export async function createTodo(
 		const todo: TodoRecord = {
 			id,
 			title: input.title,
-			status: input.status?.trim().toLowerCase() ?? "open",
+			status: normalizeTodoStatus(input.status ?? "open"),
 			tags: input.tags ?? [],
 			body: input.body ?? "",
 			due: input.due || undefined,
@@ -589,7 +596,7 @@ export async function updateTodo(
 	return mutateTodo(todosDir, id, owner, force, async (todo, filePath) => {
 		if (assignedElsewhere(todo, owner, force)) return assignedError(todo);
 		if (patch.title !== undefined) todo.title = patch.title;
-		if (patch.status !== undefined) todo.status = patch.status.trim().toLowerCase();
+		if (patch.status !== undefined) todo.status = normalizeTodoStatus(patch.status);
 		if (patch.tags !== undefined) todo.tags = patch.tags;
 		if (patch.body !== undefined) todo.body = patch.body;
 		if (patch.due !== undefined) todo.due = patch.due || undefined;
@@ -727,21 +734,32 @@ export async function validateTodos(
 			issues.push({ id, problem: "unreadable" });
 			continue;
 		}
-		const { frontMatter } = splitFrontMatter(content);
-		if (frontMatter && parseJsonObject(frontMatter) !== null) continue;
-		issues.push({ id, problem: frontMatter ? "invalid JSON front matter" : "missing or broken JSON front matter" });
+		const problemFor = (text: string): string | null => {
+			const { frontMatter } = splitFrontMatter(text);
+			if (!frontMatter) return "missing or broken JSON front matter";
+			if (parseJsonObject(frontMatter) === null) return "invalid JSON front matter";
+			const todo = parseTodoContent(text, id);
+			return validateTodoFields({ status: todo.status, due: todo.due });
+		};
+		const problem = problemFor(content);
+		if (problem === null) continue;
+		issues.push({ id, problem });
 		if (!repair) continue;
 
 		await withTodoLock(todosDir, id, {}, async () => {
 			const latest = await fs.readFile(filePath, "utf8");
+			if (problemFor(latest) === null) return;
 			const latestFrontMatter = splitFrontMatter(latest).frontMatter;
-			if (latestFrontMatter && parseJsonObject(latestFrontMatter) !== null) return;
+			const hadValidFrontMatter = latestFrontMatter !== "" && parseJsonObject(latestFrontMatter) !== null;
 			const backupDir = path.join(todosDir, ".trash", "backups");
 			await fs.mkdir(backupDir, { recursive: true });
 			const backupPath = path.join(backupDir, `${id}-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
 			await fs.rename(filePath, backupPath);
 			const todo = parseTodoContent(latest, id);
-			if (!todo.body.trim()) todo.body = latest;
+			if (!hadValidFrontMatter && !todo.body.trim()) todo.body = latest;
+			if (validateTodoFields({ status: todo.status })) todo.status = "open";
+			else todo.status = normalizeTodoStatus(todo.status);
+			if (todo.due && validateTodoFields({ due: todo.due })) todo.due = undefined;
 			if (!todo.title) todo.title = "(untitled)";
 			if (!todo.created_at) todo.created_at = new Date().toISOString();
 			try {
