@@ -429,6 +429,8 @@ assert(standalone("validate").status === 0, "a repaired backlog validates clean"
 
 // Deleting only renames the file, so a todo whose front matter no longer parses
 // can still be removed; the unreadable original survives in the trash.
+const undeletable = path.join(td, "beefcafe.md");
+const undeletableContent = '{\n  "title": "Real title",\n}\n\nbody\n';
 const claimedCorrupt = '{"id":"beefcafe","title":"Real title","assigned_to_session":"someone-else",}\n';
 writeFileSync(path.join(td, "beefcafe.md"), claimedCorrupt);
 const foreignDelete = standalone("delete", "beefcafe");
@@ -437,8 +439,20 @@ assert(
   `delete still respects the claim a corrupt file names: ${foreignDelete.stderr.trim()}`,
 );
 assert(readFileSync(path.join(td, "beefcafe.md"), "utf8") === claimedCorrupt, "a refused delete leaves the file alone");
-const undeletable = path.join(td, "beefcafe.md");
-const undeletableContent = '{\n  "title": "Real title",\n}\n\nbody\n';
+
+// A claim is authority only where a claim can be: front matter. A body line that
+// quotes the key must not invent an owner, and an escaped session name must come
+// back as the name it is.
+writeFileSync(path.join(td, "beefcaff.md"), 'no front matter here\n\n{"assigned_to_session": "ghost"}\n');
+const ghostDelete = standalone("delete", "beefcaff");
+assert(ghostDelete.status === 0, `a body mention is not a claim: ${ghostDelete.stderr.trim()}`);
+writeFileSync(path.join(td, "beefcafe.md"), '{"id":"beefcafe","assigned_to_session":"we\\"ird\\\\name",}\n');
+const escapedClaim = standalone("delete", "beefcafe");
+assert(
+  escapedClaim.status !== 0 && escapedClaim.stderr.includes('assigned to session we"ird\\name'),
+  `an escaped session name is decoded: ${escapedClaim.stderr.trim()}`,
+);
+writeFileSync(path.join(td, "beefcafe.md"), undeletableContent);
 writeFileSync(undeletable, undeletableContent);
 const deletedBroken = standalone("delete", "beefcafe");
 assert(deletedBroken.status === 0, `CLI delete removes a malformed todo: ${deletedBroken.stderr}`);

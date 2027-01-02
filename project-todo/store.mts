@@ -234,7 +234,11 @@ export function parseTodoContent(content: string, id: string): TodoRecord {
 
 /** Best-effort read of `assigned_to_session` from front matter that does not parse. */
 function recoverAssignment(content: string): string | undefined {
-	const match = /"assigned_to_session"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(splitFrontMatter(content).frontMatter || content.slice(0, 4096));
+	// Only the front-matter region can name the session. Falling back to the whole
+	// file would let a body line quote the key and invent an owner.
+	const { frontMatter } = splitFrontMatter(content);
+	if (!frontMatter) return undefined;
+	const match = /"assigned_to_session"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(frontMatter);
 	if (!match) return undefined;
 	try {
 		const value = JSON.parse(`"${match[1]}"`) as string;
