@@ -16,16 +16,19 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cli = path.join(packageDir, "dist", "cli.mjs");
+const store = path.join(packageDir, "dist", "store.mjs");
 const rounds = Number(process.argv[2] ?? 1);
 
-if (!existsSync(cli)) {
-  console.error(`build the CLI first: npm run build (missing ${cli})`);
+if (!existsSync(cli) || !existsSync(store)) {
+  console.error(`build the CLI first: npm run build (missing ${existsSync(cli) ? store : cli})`);
   process.exit(1);
 }
+
+const { splitFrontMatter } = await import(pathToFileURL(store).href);
 
 const failures = [];
 const crashes = [];
@@ -109,11 +112,13 @@ async function appendContention() {
   }
   const files = readdirSync(dir).filter((entry) => /^[a-f0-9]{8}\.md$/.test(entry));
   for (const file of files) {
+    // The store's reader decides what counts as front matter; taking the last `}`
+    // would find one inside a body code block and call a healthy todo broken.
     const content = readFileSync(path.join(dir, file), "utf8");
-    const end = content.lastIndexOf("\n}");
+    const { frontMatter } = splitFrontMatter(content);
     let parsed = null;
     try {
-      parsed = JSON.parse(content.slice(0, end + 2));
+      parsed = frontMatter ? JSON.parse(frontMatter) : null;
     } catch {
       parsed = null;
     }
@@ -225,10 +230,15 @@ async function deleteContention() {
   rmSync(work, { recursive: true, force: true });
 }
 
-for (let round = 1; round <= rounds; round += 1) {
-  await appendContention();
-  await repairContention();
-  await deleteContention();
+try {
+  for (let round = 1; round <= rounds; round += 1) {
+    await appendContention();
+    await repairContention();
+    await deleteContention();
+  }
+} catch (error) {
+  // A probe that throws should still report and clean up, not scatter temp dirs.
+  crashes.push(error instanceof Error ? error.message : String(error));
 }
 
 const report = { checks, rounds, failures, crashes };
