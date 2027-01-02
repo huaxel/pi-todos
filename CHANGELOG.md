@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1] - 2027-01-02
+
+### Fixed
+
+- A todo whose front matter stopped parsing is no longer blanked: `update`, `append`, `claim`, `release`, and `done` report it and point at `validate --repair`, while `delete` and repair still honour the claim the unreadable file names.
+- `validate` reports what it finds in that run, and `--repair` fails only while a file stays broken, including when a live lock blocks the rewrite.
+- `project-todo` rejects flags the command does not read instead of dropping their values, and accepts `--` so a title can begin with a dash. Todo bodies, the `/todos` detail fields, and CLI error messages strip terminal escapes, and front matter is located with the store's scanner rather than a guessed brace.
+
+### Changed
+
+- Publishing runs `npm run check:locks`, which spawns real processes against one backlog to prove an acknowledged append lands exactly once.
+
 ## [0.7.0] - 2026-12-30
 
 ### Changed
