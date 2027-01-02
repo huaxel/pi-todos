@@ -328,8 +328,22 @@ assert(missingTitle.status !== 0 && /needs a title/.test(missingTitle.stderr), "
 
 const malformed = path.join(td, "badc0de1.md");
 writeFileSync(malformed, "no front matter here\n");
+// Front matter that no longer parses reads as an empty record, so a mutation used
+// to blank the title, tags, and creation date instead of reporting the problem.
+const appendBroken = standalone("append", "badc0de1", "should not clobber");
+assert(appendBroken.status !== 0 && /malformed front matter/.test(appendBroken.stderr), "mutations refuse malformed front matter");
+assert(readFileSync(malformed, "utf8") === "no front matter here\n", "malformed file is untouched after a refused mutation");
 const invalid = standalone("validate");
 assert(invalid.status === 1 && /badc0de1/i.test(invalid.stdout), "CLI validate exits non-zero and names the broken file");
+// A file another session holds cannot be repaired, so the command must not claim
+// success: scripts gate on this exit code.
+const brokenLock = path.join(td, "badc0de1.lock");
+writeFileSync(brokenLock, JSON.stringify({ id: "badc0de1", pid: 99999, token: "held", session: "other", created_at: new Date().toISOString() }));
+const blockedRepair = standalone("validate", "--repair");
+assert(blockedRepair.status === 1, `CLI validate --repair exits non-zero while a broken file stays locked: ${blockedRepair.status}`);
+assert(/not repaired/.test(blockedRepair.stdout) && /locked/.test(blockedRepair.stdout), "unrepaired issue names the lock failure");
+assert(readFileSync(malformed, "utf8") === "no front matter here\n", "locked broken file is not rewritten");
+unlinkSync(brokenLock);
 const repaired = standalone("validate", "--repair");
 assert(repaired.status === 0, `CLI validate --repair succeeds: ${repaired.stderr}`);
 assert(readFileSync(malformed, "utf8").startsWith("{"), "validate --repair rewrote a parseable front matter");

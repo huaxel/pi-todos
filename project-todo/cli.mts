@@ -214,7 +214,7 @@ async function main([command, ...rest]: string[]) {
 			console.log(serializeValidateResult(outcome));
 			// Repairs resolve what they report, so only an unrepaired issue fails the
 			// command; a script can then gate on the exit code.
-			if (outcome.issues.length > 0 && !parsed.has("repair")) process.exitCode = 1;
+			if (outcome.issues.length > outcome.repaired) process.exitCode = 1;
 			return;
 		}
 		default:

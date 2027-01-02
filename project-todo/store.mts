@@ -48,6 +48,10 @@ export interface TodoLockOwner {
 
 export type TodoResult<T = TodoRecord> = T | { error: string };
 
+export function isTodoError<T>(value: TodoResult<T> | null | undefined): value is { error: string } {
+	return Boolean(value) && typeof value === "object" && "error" in (value as object);
+}
+
 interface LockInfo {
 	token?: string;
 	session?: string | null;
@@ -552,8 +556,21 @@ async function mutateTodo(
 	const filePath = getTodoPath(todosDir, id);
 	if (!existsSync(filePath)) return notFound;
 	return withTodoLock(todosDir, id, owner, async () => {
-		const todo = getTodo(todosDir, id);
-		return todo ? fn(todo, filePath) : notFound;
+		let content: string;
+		try {
+			content = await fs.readFile(filePath, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return notFound;
+			return { error: `Failed to read todo ${formatTodoId(id)}: ${error instanceof Error ? error.message : "unknown error"}` };
+		}
+		// Front matter that no longer parses reads as an empty record, so writing it
+		// back would blank the title, tags, and creation date. Refuse it and point at
+		// the path that backs the original up before rewriting.
+		const { frontMatter } = splitFrontMatter(content);
+		if (!frontMatter || parseJsonObject(frontMatter) === null) {
+			return { error: `Todo ${formatTodoId(id)} has malformed front matter. Run validate --repair first.` };
+		}
+		return fn(parseTodoContent(content, id), filePath);
 	}, force);
 }
 
@@ -759,7 +776,7 @@ export async function validateTodos(
 		issues.push({ id, problem });
 		if (!repair) continue;
 
-		await withTodoLock(todosDir, id, {}, async () => {
+		const lockResult = await withTodoLock(todosDir, id, {}, async () => {
 			const latest = await fs.readFile(filePath, "utf8");
 			if (problemFor(latest) === null) return;
 			const latestFrontMatter = splitFrontMatter(latest).frontMatter;
@@ -783,6 +800,9 @@ export async function validateTodos(
 			}
 			repaired += 1;
 		}, true);
+		// A file another session holds stays broken; say so instead of reporting a
+		// repair that did not happen.
+		if (isTodoError(lockResult)) issues[issues.length - 1].problem += ` (${lockResult.error})`;
 	}
 
 	return { issues, repaired, todos: repair ? await listTodos(todosDir) : [] };
@@ -790,7 +810,11 @@ export async function validateTodos(
 
 export function serializeValidateResult(outcome: { issues: Array<{ id: string; problem: string }>; repaired: number }): string {
 	if (outcome.issues.length === 0) return "All todo files are valid.";
-	const lines = [`${outcome.issues.length} todo file(s) with issues:`];
+	const unrepaired = outcome.issues.length - outcome.repaired;
+	const heading = unrepaired > 0
+		? `${outcome.issues.length} todo file(s) with issues (${unrepaired} not repaired):`
+		: `${outcome.issues.length} todo file(s) with issues:`;
+	const lines = [heading];
 	for (const issue of outcome.issues) lines.push(`  ${formatTodoId(issue.id)}: ${issue.problem}`);
 	if (outcome.repaired > 0) lines.push(`${outcome.repaired} repaired (originals backed up in .trash/backups).`);
 	return lines.join("\n");
