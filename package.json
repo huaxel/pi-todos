@@ -43,7 +43,8 @@
     "typecheck": "tsc --noEmit --strict --module nodenext --target esnext --skipLibCheck --allowImportingTsExtensions extensions/todos.ts project-todo/cli.mts",
     "check:release-notes": "node scripts/check-release-notes.mjs",
     "prepublishOnly": "npm run typecheck && npm test",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "check:locks": "npm run build && node scripts/stress-locks.mjs"
   },
   "files": [
     "extensions/todos.ts",

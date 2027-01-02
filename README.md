@@ -55,6 +55,8 @@ The backlog lives under `.pi/todos` relative to the project working directory. `
 
 Use Node 22.18+ (CI runs Node 22; publishing uses Node 24), Git, and `npm ci`, then run `npm run typecheck`, `npm test`, and `node scripts/verify-tarball.mjs` (which builds through `prepack` and checks the changelog version). `npm test` runs the example suite and `properties.test.mjs`, which generates front-matter and lock inputs with fast-check (a dev dependency) instead of enumerating them by hand. The tarball gate packs the artifact, loads the extension from it, and runs the built CLI from a `node_modules` path, so a `files` entry that drops a module or a build that still imports `.mts` fails before publish.
 
+Contention is checked separately: `npm run check:locks` builds the CLI and spawns several processes against one backlog, asserting that acknowledged appends land exactly once, that repair keeps the lines it rewrites, and that a delete loses no acknowledged append. It takes seconds and spawns processes, so it runs before a release rather than on every commit.
+
 ## Release
 
 Release notes should stay around 2-3 rows (about 200 words); CI and the publish workflow run `npm run check:release-notes`, and you can enable the tracked pre-push hook once per clone with `git config core.hooksPath .githooks`.
