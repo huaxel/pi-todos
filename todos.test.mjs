@@ -323,6 +323,18 @@ assert(standalone("list", "--status=closed", "--json").status === 0, "CLI accept
 const swallowedFlag = standalone("update", cliId, "--title", "--force");
 assert(swallowedFlag.status !== 0 && /needs a value/.test(swallowedFlag.stderr), "CLI does not swallow a following flag as a value");
 assert((await run({ action: "get", id: cliId })).details.todo.title !== "--force", "swallowed flag left the todo unchanged");
+// The parser knows every flag the tool has, so a flag the command ignores used to
+// parse cleanly and drop its value, which reads as success.
+const misplacedBody = standalone("add", "Misplaced body", "--body", "dropped notes");
+assert(misplacedBody.status !== 0 && /add does not take --body/.test(misplacedBody.stderr), "CLI add rejects a flag it ignores");
+const misplacedForce = standalone("show", cliId, "--force");
+assert(misplacedForce.status !== 0 && /show does not take --force/.test(misplacedForce.stderr), "CLI show rejects --force");
+assert(standalone("list", "--all", "--json").status === 0, "CLI keeps accepting every documented list flag");
+// `--` ends option parsing, so a title can start with dashes.
+const dashTitle = standalone("add", "--", "--flag-like title");
+assert(dashTitle.status === 0, `CLI add accepts -- before a dash-prefixed title: ${dashTitle.stderr}`);
+assert((await run({ action: "get", id: dashTitle.stdout.trim() })).details.todo?.title === "--flag-like title", "CLI add stored the dash-prefixed title");
+assert(standalone("delete", dashTitle.stdout.trim()).status === 0, "dash-title fixture cleaned up");
 const missingTitle = standalone("add");
 assert(missingTitle.status !== 0 && /needs a title/.test(missingTitle.stderr), "CLI add without a title explains itself");
 

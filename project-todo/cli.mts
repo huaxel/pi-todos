@@ -39,9 +39,28 @@ Claims are attributed to $PI_TODO_SESSION, else cli:<user>@<host>.`;
 const VALUE_FLAGS = new Set(["status", "tag", "query", "due", "title", "body", "limit"]);
 const BOOL_FLAGS = new Set(["all", "json", "force", "repair"]);
 
+/**
+ * Flags each command reads. The parser knows every flag the tool has, so without
+ * this an `add --body` parses cleanly and then drops its value, which reads as
+ * success. Keep in step with the usage text above.
+ */
+const COMMAND_FLAGS: Record<string, string[]> = {
+	list: ["all", "json", "status", "tag", "query", "limit"],
+	show: [],
+	add: ["tag", "due", "status"],
+	update: ["title", "status", "body", "due", "tag", "force"],
+	append: ["force"],
+	claim: ["force"],
+	release: ["force"],
+	done: ["force"],
+	delete: ["force"],
+	validate: ["repair"],
+};
+
 interface Parsed {
 	args: string[];
 	has: (name: string) => boolean;
+	names: () => string[];
 	value: (name: string) => string | undefined;
 	values: (name: string) => string[];
 }
@@ -54,6 +73,11 @@ function parse(argv: string[]): Parsed {
 	};
 	for (let index = 0; index < argv.length; index += 1) {
 		const token = argv[index];
+		// Everything after `--` is a positional, so a title can start with `--`.
+		if (token === "--") {
+			args.push(...argv.slice(index + 1));
+			break;
+		}
 		if (!token.startsWith("--")) {
 			args.push(token);
 			continue;
@@ -82,6 +106,7 @@ function parse(argv: string[]): Parsed {
 	return {
 		args,
 		has: (name) => flags.has(name),
+		names: () => [...flags.keys()],
 		value: (name) => flags.get(name)?.at(-1),
 		values: (name) => flags.get(name) ?? [],
 	};
@@ -122,6 +147,13 @@ async function main([command, ...rest]: string[]) {
 	}
 	const parsed = parse(rest);
 	const { args } = parsed;
+	const allowed = COMMAND_FLAGS[command];
+	if (!allowed) throw new Error(usage);
+	const rejected = parsed.names().filter((name) => !allowed.includes(name));
+	if (rejected.length > 0) {
+		const list = rejected.map((name) => `--${name}`).join(", ");
+		throw new Error(`${command} does not take ${list}\n\n${usage}`);
+	}
 	const dir = getTodosDir(process.cwd());
 
 	switch (command) {
