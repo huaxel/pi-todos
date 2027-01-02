@@ -237,20 +237,39 @@ export function parseTodoContent(content: string, id: string): TodoRecord {
 	};
 }
 
-/** Best-effort read of `assigned_to_session` from front matter that does not parse. */
+/**
+ * Best-effort read of `assigned_to_session` for a file whose front matter does
+ * not parse. A claim is authority, so this reads only where a claim can be
+ * written: a file that opens with `{`, up to the blank line that `serializeTodo`
+ * puts before the body. Braces need not balance, because a truncated file is the
+ * most likely corruption.
+ *
+ * The last match wins, as JSON requires for duplicate keys, and a candidate that
+ * cannot be decoded does not hide a later one. Where the two directions disagree,
+ * this errs towards honouring a claim: reading a body line as a claim costs a
+ * `--force`, while missing a real claim lets another session delete someone's
+ * work.
+ */
 function recoverAssignment(content: string): string | undefined {
-	// Only the front-matter region can name the session. Falling back to the whole
-	// file would let a body line quote the key and invent an owner.
-	const { frontMatter } = splitFrontMatter(content);
-	if (!frontMatter) return undefined;
-	const match = /"assigned_to_session"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(frontMatter);
-	if (!match) return undefined;
-	try {
-		const value = JSON.parse(`"${match[1]}"`) as string;
-		return value.trim() ? value : undefined;
-	} catch {
-		return undefined;
+	const text = content.replace(/^\uFEFF/, "").trimStart();
+	if (!text.startsWith("{")) return undefined;
+	const separator = text.search(/\r?\n[ \t]*\r?\n/);
+	const region = separator === -1 ? text : text.slice(0, separator);
+	const pattern = /"assigned_to_session"\s*:\s*(null|"((?:[^"\\]|\\.)*)")/g;
+	let assignment: string | undefined;
+	for (const match of region.matchAll(pattern)) {
+		if (match[1] === "null") {
+			assignment = undefined;
+			continue;
+		}
+		try {
+			const value = JSON.parse(`"${match[2]}"`) as string;
+			assignment = value.trim() ? value : undefined;
+		} catch {
+			// A candidate this shape cannot decode does not hide a later one.
+		}
 	}
+	return assignment;
 }
 
 export function serializeTodo(todo: TodoRecord): string {
@@ -513,7 +532,7 @@ export async function acquireLock(
 		if (!stats) continue;
 		const observed = await readLockInfo(lockPath);
 		if (now - stats.mtimeMs <= LOCK_TTL_MS) {
-			const holder = observed?.session ? ` (session ${observed.session})` : "";
+			const holder = observed?.session ? ` (session ${sanitizeText(observed.session)})` : "";
 			return { error: `Todo ${displayId} is locked${holder}. Try again later.` };
 		}
 		if (!stealStale) {
@@ -553,7 +572,7 @@ function assignedElsewhere(todo: TodoRecord, owner: TodoLockOwner, force: boolea
 }
 
 function assignedError(todo: TodoRecord, hint = "Use force to override."): { error: string } {
-	return { error: `Todo ${formatTodoId(todo.id)} is assigned to session ${todo.assigned_to_session}. ${hint}` };
+	return { error: `Todo ${formatTodoId(todo.id)} is assigned to session ${sanitizeText(String(todo.assigned_to_session))}. ${hint}` };
 }
 
 /**
@@ -839,6 +858,8 @@ export async function validateTodos(
 				throw error;
 			}
 			const todo = parseTodoContent(latest, id);
+			// Rewriting the record must not discard the claim the file still named.
+			if (!hadValidFrontMatter) todo.assigned_to_session = recoverAssignment(latest) ?? todo.assigned_to_session;
 			if (!hadValidFrontMatter && !todo.body.trim()) todo.body = latest;
 			if (validateTodoFields({ status: todo.status })) todo.status = "open";
 			else todo.status = normalizeTodoStatus(todo.status);

@@ -255,6 +255,8 @@ async function main([command, ...rest]: string[]) {
 }
 
 main(process.argv.slice(2)).catch((error) => {
-	console.error(`project-todo: ${error.message}`);
+	// Messages can quote a session name from a file or a lock, and filesystem
+	// errors quote paths; none of that should reach the terminal as escapes.
+	console.error(`project-todo: ${sanitizeText(error.message)}`);
 	process.exitCode = 1;
 });

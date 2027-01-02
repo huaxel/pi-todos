@@ -587,7 +587,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 		renderCall(args, theme) {
 			// These arguments come from the model, not from this code, so they can
 			// carry terminal escapes as readily as a file can.
-			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", String(args.action ?? ""));
+			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", sanitizeText(String(args.action ?? "")));
 			if (typeof args.id === "string" && args.id) text += " " + theme.fg("accent", formatTodoId(normalizeTodoId(sanitizeText(args.id))));
 			if (typeof args.title === "string" && args.title) text += " " + theme.fg("dim", `"${sanitizeText(args.title)}"`);
 			return new Text(text, 0, 0);
@@ -596,7 +596,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 		renderResult(result, { expanded, isPartial }, theme) {
 			if (isPartial) return new Text(theme.fg("warning", "Processing..."), 0, 0);
 			const details = result.details as TodoToolDetails | undefined;
-			if (details?.error) return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
+			if (details?.error) return new Text(theme.fg("error", `Error: ${sanitizeMultiline(details.error)}`), 0, 0);
 
 			if (details && "todos" in details && details.action !== "validate") {
 				let text = renderTodoList(theme, details.todos, expanded, details.currentSessionId);
@@ -606,7 +606,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 
 			if (!details || !("todo" in details)) {
 				const content = result.content[0];
-				return new Text(content?.type === "text" ? content.text : "", 0, 0);
+				return new Text(content?.type === "text" ? sanitizeMultiline(content.text) : "", 0, 0);
 			}
 
 			let text = renderTodoDetail(theme, details.todo, expanded);
@@ -650,7 +650,7 @@ export default function todosExtension(pi: ExtensionAPI) {
 						copyToClipboard(text);
 						ctx.ui.notify(message, "info");
 					} catch (error) {
-						ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+						ctx.ui.notify(sanitizeMultiline(error instanceof Error ? error.message : String(error)), "error");
 					}
 					show(selector);
 				};

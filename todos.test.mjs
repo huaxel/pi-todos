@@ -452,7 +452,61 @@ assert(
   escapedClaim.status !== 0 && escapedClaim.stderr.includes('assigned to session we"ird\\name'),
   `an escaped session name is decoded: ${escapedClaim.stderr.trim()}`,
 );
-writeFileSync(path.join(td, "beefcafe.md"), undeletableContent);
+
+// Corruption rarely leaves balanced braces: a truncated file is the likely shape,
+// and a duplicate key resolves the way JSON says it does. Both must still name
+// the claim, or another session deletes the work without --force.
+for (const [label, content] of [
+  ["truncated front matter", '{"id":"beefcafe","title":"T","assigned_to_session":"owner-B"'],
+  ["duplicate keys", '{"assigned_to_session":"","assigned_to_session":"owner-B",}\n'],
+  ["truncated with a body", '{"id":"beefcafe","title":"T","assigned_to_session":"owner-B"\n\nnotes\n'],
+]) {
+  writeFileSync(path.join(td, "beefcafe.md"), content);
+  const refused = standalone("delete", "beefcafe");
+  assert(
+    refused.status !== 0 && /assigned to session owner-B/.test(refused.stderr),
+    `${label} still names its claim: ${refused.stderr.trim()}`,
+  );
+}
+// The same corruption must not let a body line invent an owner either.
+writeFileSync(path.join(td, "beefcafe.md"), '{"id":"beefcafe","title":"T"\n\nnote "assigned_to_session": "ghost" }\n');
+assert(standalone("delete", "beefcafe").status === 0, "a body line past unbalanced front matter is not a claim");
+
+// Repair rewrites the file; it must keep the claim that file named.
+writeFileSync(path.join(td, "beefcafe.md"), '{"id":"beefcafe","title":"T","assigned_to_session":"owner-B",}\n\nbody\n');
+const repairedClaim = standalone("validate", "--repair");
+assert(repairedClaim.status === 0, `repair succeeds: ${repairedClaim.stderr}`);
+const repairedText = readFileSync(path.join(td, "beefcafe.md"), "utf8");
+assert(/"assigned_to_session": "owner-B"/.test(repairedText), "repair keeps the claim the corrupt file named");
+assert(standalone("delete", "beefcafe").status !== 0, "the preserved claim is enforced after repair");
+assert(standalone("delete", "beefcafe", "--force").status === 0, "the preserved claim can still be forced");
+
+// Error text can quote a session name from a file or a lock, so it is sanitized.
+writeFileSync(path.join(td, "beefcafe.md"), JSON.stringify({ id: "beefcafe", title: "T", tags: [], status: "open", created_at: "x", assigned_to_session: "evil\u001b[2Jsession" }, null, 2) + "\n");
+const hostileError = spawnSync(process.execPath, [cli, "update", "TODO-beefcafe", "--title", "x"], {
+  cwd: tmp, env: { ...process.env, PI_TODO_PATH: td, PI_TODO_SESSION: "someone" }, encoding: "utf8",
+});
+assert(hostileError.status !== 0, "a foreign claim blocks the update");
+assert(
+  !/[\u0000-\u0008\u000b-\u001f]/.test(hostileError.stderr),
+  `no control characters from a claimed session name: ${JSON.stringify(hostileError.stderr.trim())}`,
+);
+const renderTheme = { fg: (_color, text) => text, bold: (text) => text };
+// The store's own error text is the source three surfaces share, so it is
+// sanitized there too, not only in each renderer.
+const storeError = await updateTodo(td, "beefcafe", { title: "x" }, { session: "someone" });
+assert("error" in storeError && !/[\u0000-\u0008\u000b-\u001f]/.test(storeError.error), `the store sanitizes the session it quotes: ${JSON.stringify(storeError.error)}`);
+
+const hostileDetailsRendered = def
+  .renderResult({ content: [{ type: "text", text: "" }], details: { action: "update", error: "Todo TODO-beefcafe is assigned to session evil\u001b[2Jsession." } }, { expanded: false, isPartial: false }, renderTheme)
+  .render(80)
+  .join("\n");
+assert(
+  !/[\u0000-\u0008\u000b-\u001f]/.test(hostileDetailsRendered),
+  `no control characters in the tool's error rendering: ${JSON.stringify(hostileDetailsRendered.trim())}`,
+);
+unlinkSync(path.join(td, "beefcafe.md"));
+rmSync(path.join(td, ".trash"), { recursive: true, force: true });
 writeFileSync(undeletable, undeletableContent);
 const deletedBroken = standalone("delete", "beefcafe");
 assert(deletedBroken.status === 0, `CLI delete removes a malformed todo: ${deletedBroken.stderr}`);

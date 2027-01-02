@@ -13,7 +13,7 @@
  * Usage: npm run build && node scripts/stress-locks.mjs [rounds]
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +44,14 @@ const run = (work, args) =>
     let err = "";
     child.stdout.on("data", (chunk) => (out += chunk));
     child.stderr.on("data", (chunk) => (err += chunk));
-    child.on("close", (code) => resolve({ code, out: out.trim(), err: err.trim(), command: args[0] }));
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, out: out.trim(), err: err.trim(), command: args[0] });
+    });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      crashes.push(`${args[0]} did not finish within 60s`);
+    }, 60_000);
   });
 
 /** An error the protocol is allowed to report under contention. */
@@ -128,11 +135,13 @@ async function repairContention() {
   const id = "beefc0de";
   mkdirSync(dir, { recursive: true });
   const original = ["[original-1]", "[original-2]", "[original-3]"];
-  const corrupt = () =>
-    writeFileSync(
-      path.join(dir, `${id}.md`),
-      `{\n  "id": "${id}",\n  "title": "Broken",\n}\n\n${original.join("\n")}\n`,
-    );
+  // Written atomically: a repair that reads during a truncate-and-write would see
+  // a torn file and rewrite it from what it read, which loses the lines below.
+  const corrupt = () => {
+    const temp = path.join(dir, `.${id}.md.tmp`);
+    writeFileSync(temp, `{\n  "id": "${id}",\n  "title": "Broken",\n}\n\n${original.join("\n")}\n`);
+    renameSync(temp, path.join(dir, `${id}.md`));
+  };
   corrupt();
 
   const acknowledged = [];
@@ -168,7 +177,7 @@ async function repairContention() {
     const saved = readFileSync(path.join(trashDir, backup), "utf8");
     for (const token of original) check(saved.includes(token), `backup ${backup} lost original line ${token}`);
   }
-  console.log(`repair contention: ${acknowledged.length} appends survived, ${backups.length} backups`);
+  console.log(`repair contention: ${acknowledged.length} appends acknowledged, ${backups.length} backups`);
   rmSync(work, { recursive: true, force: true });
 }
 
@@ -187,9 +196,16 @@ async function deleteContention() {
       }
     }),
   );
+  // Deleting loses the lock race easily, and a "locked" answer would leave the
+  // scenario's own invariant unchecked, so retry until the file moves.
   const deletion = (async () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
-    return run(work, ["delete", id]);
+    let last = await run(work, ["delete", id]);
+    for (let attempt = 0; attempt < 25 && last.code !== 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      last = await run(work, ["delete", id]);
+    }
+    return last;
   })();
   const [, deleted] = await Promise.all([workers, deletion]);
   expectClean(deleted, "delete");
@@ -198,6 +214,7 @@ async function deleteContention() {
   const trashed = existsSync(trashDir) ? readdirSync(trashDir).filter((entry) => entry.startsWith(id.slice("TODO-".length))) : [];
   const landed = existsSync(path.join(dir, `${id.slice("TODO-".length)}.md`));
   check(landed || trashed.length > 0, "delete lost the todo entirely");
+  check(trashed.length > 0, `delete never landed, so its invariant went unchecked: ${deleted.err || deleted.out}`);
   if (trashed.length > 0) {
     const trashedText = readFileSync(path.join(trashDir, trashed[0]), "utf8");
     const lost = acknowledged.filter((token) => !trashedText.includes(token));
