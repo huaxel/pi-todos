@@ -837,6 +837,12 @@ export async function validateTodos(
 		if (!repair) continue;
 
 		let wrote = false;
+		// Repair takes the lock without an owner and may steal a stale one: a file
+		// that no longer parses is often held by a session that is gone, and there is
+		// no `force` on this command to appeal to. It therefore rewrites a file even
+		// when another session claimed it, which the claim rules block everywhere
+		// else; the claim survives in the rewritten record below, and a fresh lock
+		// still refuses the repair outright.
 		const lockResult = await withTodoLock(todosDir, id, {}, async () => {
 			const latest = await fs.readFile(filePath, "utf8").catch((error: NodeJS.ErrnoException) => {
 				// Deleted under the lock, for instance by another session's delete.
