@@ -658,6 +658,25 @@ assert(
   `no control characters from status, tags, or created_at: ${JSON.stringify(hostileRendered.split("\n").slice(1, 4))}`,
 );
 assert(/a \[2Jb/.test(hostileRendered) && /open \[31m/.test(hostileRendered), "the fields still read as written, minus the escapes");
+
+// The tool call line prints arguments that came from the model, not from this
+// code, so they are sanitized too.
+const callLine = def.renderCall({ action: "update", id: "\u001b[2J", title: "a\u0007b" }, theme).render(80).join("\n");
+assert(!/[\u0000-\u0008\u000b-\u001f]/.test(callLine), `no control characters from tool arguments: ${JSON.stringify(callLine.trim())}`);
+assert(/a b/.test(callLine), "sanitizing the call line keeps its text");
+
+// A lock file can name a session, and validate prints it while reporting a lock.
+const hostileLock = path.join(td, "beefcafe.md");
+writeFileSync(hostileLock, "no front matter here\n");
+writeFileSync(path.join(td, "beefcafe.lock"), JSON.stringify({ id: "beefcafe", pid: 1, token: "t", session: "evil\u001b[2Jsession" }));
+const hostileValidate = standalone("validate", "--repair");
+assert(hostileValidate.status === 1 && /is locked/.test(hostileValidate.stdout), "the lock is still reported");
+assert(
+  !/[\u0000-\u0008\u000b-\u001f]/.test(hostileValidate.stdout),
+  `no control characters from a lock holder's session name: ${JSON.stringify(hostileValidate.stdout.split("\n")[1])}`,
+);
+unlinkSync(path.join(td, "beefcafe.lock"));
+unlinkSync(hostileLock);
 await run({ action: "delete", id: dueId, force: true });
 await run({ action: "delete", id: externalId });
 

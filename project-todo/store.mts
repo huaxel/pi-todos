@@ -885,7 +885,8 @@ export function serializeValidateResult(outcome: { issues: Array<{ id: string; p
 			? `${outcome.issues.length} todo file(s) repaired:`
 			: `${outcome.issues.length} todo file(s) with issues:`;
 	const lines = [heading];
-	for (const issue of outcome.issues) lines.push(`  ${formatTodoId(issue.id)}: ${issue.problem}`);
+	// A problem can quote a lock holder's session name, which comes from a lock file.
+	for (const issue of outcome.issues) lines.push(`  ${formatTodoId(issue.id)}: ${sanitizeText(issue.problem)}`);
 	if (outcome.repaired > 0) lines.push(`${outcome.repaired} repaired (originals backed up in .trash/backups).`);
 	return lines.join("\n");
 }

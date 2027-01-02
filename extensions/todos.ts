@@ -585,9 +585,11 @@ export default function todosExtension(pi: ExtensionAPI) {
 		},
 
 		renderCall(args, theme) {
+			// These arguments come from the model, not from this code, so they can
+			// carry terminal escapes as readily as a file can.
 			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", String(args.action ?? ""));
-			if (typeof args.id === "string" && args.id) text += " " + theme.fg("accent", formatTodoId(normalizeTodoId(args.id)));
-			if (typeof args.title === "string" && args.title) text += " " + theme.fg("dim", `"${args.title}"`);
+			if (typeof args.id === "string" && args.id) text += " " + theme.fg("accent", formatTodoId(normalizeTodoId(sanitizeText(args.id))));
+			if (typeof args.title === "string" && args.title) text += " " + theme.fg("dim", `"${sanitizeText(args.title)}"`);
 			return new Text(text, 0, 0);
 		},
 
