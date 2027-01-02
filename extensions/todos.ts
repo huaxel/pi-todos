@@ -52,6 +52,7 @@ import {
 	listTodos,
 	normalizeTodoId,
 	releaseTodoAssignment,
+	sanitizeMultiline,
 	sanitizeText,
 	searchTodos,
 	selectTodos,
@@ -176,7 +177,7 @@ function renderTodoList(theme: Theme, todos: TodoFrontMatter[], expanded: boolea
 function renderTodoDetail(theme: Theme, todo: TodoRecord, expanded: boolean): string {
 	const summary = renderTodoHeading(theme, todo);
 	if (!expanded) return summary;
-	const body = todo.body?.trim() || "No details yet.";
+	const body = sanitizeMultiline(todo.body ?? "").trim() || "No details yet.";
 	return [
 		summary,
 		theme.fg("muted", `Status: ${todo.status}`),
@@ -414,7 +415,10 @@ class TodoDetailOverlayComponent implements Component {
 	}
 
 	private buildMarkdown(): Markdown {
-		return new Markdown(this.todo.body?.trim() || "_No details yet._", 1, 0, getMarkdownTheme());
+		// A body is file content and can carry terminal escapes; Markdown would pass
+		// them straight to the terminal, so strip them without flattening the lines.
+		const body = sanitizeMultiline(this.todo.body ?? "").trim();
+		return new Markdown(body || "_No details yet._", 1, 0, getMarkdownTheme());
 	}
 
 	handleInput(keyData: string): void {

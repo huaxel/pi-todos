@@ -20,6 +20,11 @@ export function sanitizeText(text: string): string {
 	return text.replace(/[\p{Cc}\p{Cf}]/gu, " ");
 }
 
+/** The same removal, keeping the line structure a body needs. */
+export function sanitizeMultiline(text: string): string {
+	return text.replace(/[\p{Cc}\p{Cf}]/gu, (character) => (character === "\n" || character === "\t" ? character : " "));
+}
+
 /** `done` is accepted as an alias and stored as its canonical state, `closed`. */
 export function normalizeTodoStatus(status: string): string {
 	const value = status.trim().toLowerCase();

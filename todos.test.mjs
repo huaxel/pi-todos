@@ -606,6 +606,42 @@ await todoCommand.handler(dueId.slice("TODO-".length), {
 });
 assert(/Bell/.test(bellLines), "the overlay still shows the title text");
 assert(!/[\u0000-\u0008\u000b-\u001f]/.test(bellLines), `no control characters in the overlay frame: ${JSON.stringify(bellLines.split("\n")[1])}`);
+
+// A body is file content too. Markdown would hand its escape sequences straight
+// to the terminal, so both the overlay and the tool's own rendering strip them
+// while keeping the line structure that makes a body readable.
+await run({ action: "update", id: dueId, body: "line one\u001b[2Jline two\u0007\nsecond\u001b[31mparagraph", force: true });
+let bodyLines = "";
+let bodyCalls = 0;
+await todoCommand.handler(dueId.slice("TODO-".length), {
+  ...ctx, mode: "tui", hasUI: true,
+  ui: { ...ctx.ui, custom: async factory => {
+    const component = factory(
+      { requestRender() {}, terminal: { rows: 40, columns: 100 } },
+      theme,
+      { matches: (key, action) => key === action },
+      () => {},
+    );
+    if (bodyCalls++ === 0) {
+      component.handleInput("tui.select.confirm");
+      component.handleInput("\r");
+    } else {
+      bodyLines = component.render(100).join("\n");
+      component.handleInput("tui.select.cancel");
+    }
+  } },
+});
+assert(/line one/.test(bodyLines) && /second/.test(bodyLines), "the overlay still shows the body lines");
+assert(
+  !/[\u0000-\u0008\u000b-\u001f]/.test(bodyLines),
+  `no control characters from the body: ${JSON.stringify(bodyLines.split("\n").find((line) => line.includes("line one")))}`,
+);
+const renderedDetails = {
+  content: [{ type: "text", text: "" }],
+  details: { action: "get", todo: { id: dueId.slice("TODO-".length), title: "Body", tags: [], status: "open", created_at: "2026-01-01T00:00:00Z", body: "a\u001b[2Jb\n\u0007c" } },
+};
+const toolRendered = def.renderResult(renderedDetails, { expanded: true, isPartial: false }, theme).render(80).join("\n");
+assert(!/[\u0000-\u0008\u000b-\u001f]/.test(toolRendered), `no control characters in the tool's body rendering: ${JSON.stringify(toolRendered.slice(0, 80))}`);
 await run({ action: "delete", id: dueId, force: true });
 await run({ action: "delete", id: externalId });
 
