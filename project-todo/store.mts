@@ -773,9 +773,11 @@ export async function validateTodos(
 		};
 		const problem = problemFor(content);
 		if (problem === null) continue;
-		issues.push({ id, problem });
+		const issue = { id, problem };
+		issues.push(issue);
 		if (!repair) continue;
 
+		let wrote = false;
 		const lockResult = await withTodoLock(todosDir, id, {}, async () => {
 			const latest = await fs.readFile(filePath, "utf8");
 			if (problemFor(latest) === null) return;
@@ -799,10 +801,16 @@ export async function validateTodos(
 				throw error;
 			}
 			repaired += 1;
+			wrote = true;
 		}, true);
-		// A file another session holds stays broken; say so instead of reporting a
-		// repair that did not happen.
-		if (isTodoError(lockResult)) issues[issues.length - 1].problem += ` (${lockResult.error})`;
+		// The scan ran before the lock was taken, so another session may have
+		// repaired the file (or be repairing it) in between. Report an issue only if
+		// it is still true now; a lock error is transient and says so.
+		if (!wrote) {
+			const now = await fs.readFile(filePath, "utf8").catch(() => null);
+			if (now !== null && problemFor(now) === null) issues.splice(issues.indexOf(issue), 1);
+			else if (isTodoError(lockResult)) issue.problem += ` (${lockResult.error})`;
+		}
 	}
 
 	return { issues, repaired, todos: repair ? await listTodos(todosDir) : [] };
@@ -813,7 +821,9 @@ export function serializeValidateResult(outcome: { issues: Array<{ id: string; p
 	const unrepaired = outcome.issues.length - outcome.repaired;
 	const heading = unrepaired > 0
 		? `${outcome.issues.length} todo file(s) with issues (${unrepaired} not repaired):`
-		: `${outcome.issues.length} todo file(s) with issues:`;
+		: outcome.repaired > 0
+			? `${outcome.issues.length} todo file(s) repaired:`
+			: `${outcome.issues.length} todo file(s) with issues:`;
 	const lines = [heading];
 	for (const issue of outcome.issues) lines.push(`  ${formatTodoId(issue.id)}: ${issue.problem}`);
 	if (outcome.repaired > 0) lines.push(`${outcome.repaired} repaired (originals backed up in .trash/backups).`);

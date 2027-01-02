@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, claimTodoAssignment, updateTodo } from "./project-todo/store.mts";
+import { acquireLock, claimTodoAssignment, serializeValidateResult, updateTodo, validateTodos } from "./project-todo/store.mts";
 import { DefaultResourceLoader, initTheme, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
@@ -358,10 +358,32 @@ assert(readFileSync(malformed, "utf8") === "no front matter here\n", "locked bro
 unlinkSync(brokenLock);
 const repaired = standalone("validate", "--repair");
 assert(repaired.status === 0, `CLI validate --repair succeeds: ${repaired.stderr}`);
+assert(/1 todo file\(s\) repaired:/.test(repaired.stdout), `a fully repaired run does not announce broken files: ${repaired.stdout.split("\n")[0]}`);
 assert(readFileSync(malformed, "utf8").startsWith("{"), "validate --repair rewrote a parseable front matter");
 const repairBackups = readdirSync(path.join(td, ".trash", "backups")).filter(entry => entry.startsWith("badc0de1"));
 assert(repairBackups.length === 1, "validate --repair keeps the original in .trash/backups");
 assert(standalone("validate").status === 0, "a repaired backlog validates clean");
+
+// Two sessions repairing at once must not make either claim work the other did,
+// nor make the file disappear. One writes, the other either finds it valid or
+// reports the lock honestly.
+{
+  const raceDir = path.join(tmp, "repair-race");
+  mkdirSync(raceDir, { recursive: true });
+  writeFileSync(path.join(raceDir, "feedc0de.md"), "no front matter here\n");
+  const [first, second] = await Promise.all([validateTodos(raceDir, true), validateTodos(raceDir, true)]);
+  const writers = [first, second].filter((outcome) => outcome.repaired === 1);
+  assert(writers.length === 1, `exactly one concurrent repair writes: ${first.repaired}/${second.repaired}`);
+  const idle = [first, second].find((outcome) => outcome.repaired === 0);
+  assert(
+    idle.issues.length === 0 || idle.issues.every((issue) => /locked/.test(issue.problem)),
+    `the idle repairer reports the lock, not a bare broken file: ${JSON.stringify(idle.issues)}`,
+  );
+  assert(readFileSync(path.join(raceDir, "feedc0de.md"), "utf8").startsWith("{"), "the raced file ends repaired");
+  assert(/repaired:/.test(serializeValidateResult(writers[0])), "the repairer reports the repair it made");
+  rmSync(raceDir, { recursive: true, force: true });
+  console.log("ok: concurrent repairs write once and report the lock honestly");
+}
 
 // Field invariants are part of validation, not only write-time checks.
 const fieldBadId = "badf00d1";
