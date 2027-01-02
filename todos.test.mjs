@@ -347,6 +347,8 @@ assert(appendBroken.status !== 0 && /malformed front matter/.test(appendBroken.s
 assert(readFileSync(malformed, "utf8") === "no front matter here\n", "malformed file is untouched after a refused mutation");
 const invalid = standalone("validate");
 assert(invalid.status === 1 && /badc0de1/i.test(invalid.stdout), "CLI validate exits non-zero and names the broken file");
+// A run that was never asked to repair must not claim anything about repairing.
+assert(!/not repaired/.test(invalid.stdout), `plain validate does not mention repair: ${invalid.stdout.split("\n")[0]}`);
 // A file another session holds cannot be repaired, so the command must not claim
 // success: scripts gate on this exit code.
 const brokenLock = path.join(td, "badc0de1.lock");
@@ -384,6 +386,44 @@ assert(standalone("validate").status === 0, "a repaired backlog validates clean"
   rmSync(raceDir, { recursive: true, force: true });
   console.log("ok: concurrent repairs write once and report the lock honestly");
 }
+
+// A file deleted while another session holds its lock is not a broken todo any
+// more, so it must not be reported as one, and a file that disappears mid-run
+// must not reject the whole validation.
+{
+  const gone = path.join(tmp, "vanished-todo");
+  mkdirSync(gone, { recursive: true });
+  const gonePath = path.join(gone, "aaaa0011.md");
+  writeFileSync(gonePath, "no front matter here\n" + "x".repeat(8 * 1024 * 1024));
+  writeFileSync(
+    path.join(gone, "aaaa0011.lock"),
+    JSON.stringify({ pid: 1, token: "held", session: "other", created_at: new Date().toISOString() }),
+  );
+  setTimeout(() => { if (existsSync(gonePath)) unlinkSync(gonePath); }, 1);
+  const vanished = await validateTodos(gone, true);
+  assert(
+    vanished.issues.length === 0,
+    `a deleted todo is not an outstanding issue: ${JSON.stringify(vanished.issues)}`,
+  );
+  rmSync(gone, { recursive: true, force: true });
+  console.log("ok: a todo deleted mid-run is not reported as broken");
+}
+
+// Deleting only renames the file, so a todo whose front matter no longer parses
+// can still be removed; the unreadable original survives in the trash.
+const undeletable = path.join(td, "beefcafe.md");
+const undeletableContent = '{\n  "title": "Real title",\n}\n\nbody\n';
+writeFileSync(undeletable, undeletableContent);
+const deletedBroken = standalone("delete", "beefcafe");
+assert(deletedBroken.status === 0, `CLI delete removes a malformed todo: ${deletedBroken.stderr}`);
+assert(!existsSync(undeletable), "the malformed file left the backlog");
+const trashedBroken = readdirSync(path.join(td, ".trash")).filter((entry) => entry.startsWith("beefcafe"));
+assert(trashedBroken.length === 1, "the malformed file is in the trash");
+assert(
+  readFileSync(path.join(td, ".trash", trashedBroken[0]), "utf8") === undeletableContent,
+  "the trashed copy is untouched, so delete never rewrote it",
+);
+console.log("ok: delete works on a malformed todo and preserves its bytes");
 
 // Field invariants are part of validation, not only write-time checks.
 const fieldBadId = "badf00d1";
@@ -499,6 +539,33 @@ await todoCommand.handler(dueId.slice("TODO-".length), {
 assert(/\[due 2027-05-06\]/.test(selectorLines), `selector shows the due date: ${selectorLines.slice(0, 120)}`);
 assert(/due 2027-05-06/.test(overlayLines), `detail view shows the due date: ${overlayLines.split("\n").slice(1, 3).join(" | ")}`);
 assert(/assigned: test-session/.test(overlayLines), "detail view names the assigned session");
+
+// A title carrying terminal control characters must not reach the frame: the
+// overlay draws its own border out of the title line.
+const bellTitle = "Bell\u0007Task\u001b[31m";
+await run({ action: "update", id: dueId, title: bellTitle, force: true });
+let bellLines = "";
+let bellCalls = 0;
+await todoCommand.handler(dueId.slice("TODO-".length), {
+  ...ctx, mode: "tui", hasUI: true,
+  ui: { ...ctx.ui, custom: async factory => {
+    const component = factory(
+      { requestRender() {}, terminal: { rows: 40, columns: 100 } },
+      theme,
+      { matches: (key, action) => key === action },
+      () => {},
+    );
+    if (bellCalls++ === 0) {
+      component.handleInput("tui.select.confirm");
+      component.handleInput("\r");
+    } else {
+      bellLines = component.render(100).join("\n");
+      component.handleInput("tui.select.cancel");
+    }
+  } },
+});
+assert(/Bell/.test(bellLines), "the overlay still shows the title text");
+assert(!/[\u0000-\u0008\u000b-\u001f]/.test(bellLines), `no control characters in the overlay frame: ${JSON.stringify(bellLines.split("\n")[1])}`);
 await run({ action: "delete", id: dueId, force: true });
 await run({ action: "delete", id: externalId });
 

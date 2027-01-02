@@ -548,6 +548,7 @@ async function mutateTodo(
 	owner: TodoLockOwner,
 	force: boolean,
 	fn: (todo: TodoRecord, filePath: string) => Promise<TodoResult>,
+	options: { allowUnparseable?: boolean } = {},
 ): Promise<TodoResult> {
 	const validated = validateTodoId(rawId);
 	if ("error" in validated) return validated;
@@ -568,7 +569,13 @@ async function mutateTodo(
 		// the path that backs the original up before rewriting.
 		const { frontMatter } = splitFrontMatter(content);
 		if (!frontMatter || parseJsonObject(frontMatter) === null) {
-			return { error: `Todo ${formatTodoId(id)} has malformed front matter. Run validate --repair first.` };
+			if (!options.allowUnparseable) {
+				return { error: `Todo ${formatTodoId(id)} has malformed front matter. Run validate --repair first.` };
+			}
+			// Deleting matches a file by name and never rewrites it, so it needs no
+			// parsed fields; ownership cannot be read, but the move to .trash is
+			// reversible and the file is unusable to every other operation anyway.
+			return fn(parseTodoContent(content, id), filePath);
 		}
 		return fn(parseTodoContent(content, id), filePath);
 	}, force);
@@ -704,7 +711,7 @@ export async function deleteTodo(
 		await fs.mkdir(trashDir, { recursive: true });
 		await fs.rename(filePath, path.join(trashDir, `${todo.id}-${Date.now()}.md`));
 		return todo;
-	});
+	}, { allowUnparseable: true });
 }
 
 /**
@@ -750,7 +757,7 @@ export async function collectGarbage(todosDir: string, owner: TodoLockOwner): Pr
 export async function validateTodos(
 	todosDir: string,
 	repair: boolean,
-): Promise<{ issues: Array<{ id: string; problem: string }>; repaired: number; todos: TodoFrontMatter[] }> {
+): Promise<{ issues: Array<{ id: string; problem: string }>; repaired: number; repair: boolean; todos: TodoFrontMatter[] }> {
 	const entries = await fs.readdir(todosDir).catch(() => [] as string[]);
 	const issues: Array<{ id: string; problem: string }> = [];
 	let repaired = 0;
@@ -759,7 +766,14 @@ export async function validateTodos(
 		const id = todoIdFromFilename(entry);
 		if (!id) continue;
 		const filePath = path.join(todosDir, entry);
-		const content = await fs.readFile(filePath, "utf8").catch(() => null);
+		let content: string | null = null;
+		try {
+			content = await fs.readFile(filePath, "utf8");
+		} catch (error) {
+			// Gone since the directory was listed: nothing to report.
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			content = null;
+		}
 		if (content === null) {
 			issues.push({ id, problem: "unreadable" });
 			continue;
@@ -779,7 +793,12 @@ export async function validateTodos(
 
 		let wrote = false;
 		const lockResult = await withTodoLock(todosDir, id, {}, async () => {
-			const latest = await fs.readFile(filePath, "utf8");
+			const latest = await fs.readFile(filePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+				// Deleted under the lock, for instance by another session's delete.
+				if (error.code === "ENOENT") return null;
+				throw error;
+			});
+			if (latest === null) return;
 			if (problemFor(latest) === null) return;
 			const latestFrontMatter = splitFrontMatter(latest).frontMatter;
 			const hadValidFrontMatter = latestFrontMatter !== "" && parseJsonObject(latestFrontMatter) !== null;
@@ -807,19 +826,28 @@ export async function validateTodos(
 		// repaired the file (or be repairing it) in between. Report an issue only if
 		// it is still true now; a lock error is transient and says so.
 		if (!wrote) {
-			const now = await fs.readFile(filePath, "utf8").catch(() => null);
-			if (now !== null && problemFor(now) === null) issues.splice(issues.indexOf(issue), 1);
+			let now: string | null = null;
+			let vanished = false;
+			try {
+				now = await fs.readFile(filePath, "utf8");
+			} catch (error) {
+				vanished = (error as NodeJS.ErrnoException).code === "ENOENT";
+			}
+			// A deleted file has no issue left to report; a file someone else repaired
+			// does not either.
+			if (vanished || (now !== null && problemFor(now) === null)) issues.splice(issues.indexOf(issue), 1);
 			else if (isTodoError(lockResult)) issue.problem += ` (${lockResult.error})`;
 		}
 	}
 
-	return { issues, repaired, todos: repair ? await listTodos(todosDir) : [] };
+	return { issues, repaired, repair, todos: repair ? await listTodos(todosDir) : [] };
 }
 
-export function serializeValidateResult(outcome: { issues: Array<{ id: string; problem: string }>; repaired: number }): string {
+export function serializeValidateResult(outcome: { issues: Array<{ id: string; problem: string }>; repaired: number; repair?: boolean }): string {
 	if (outcome.issues.length === 0) return "All todo files are valid.";
 	const unrepaired = outcome.issues.length - outcome.repaired;
-	const heading = unrepaired > 0
+	// "Not repaired" only means something for a run that was asked to repair.
+	const heading = outcome.repair && unrepaired > 0
 		? `${outcome.issues.length} todo file(s) with issues (${unrepaired} not repaired):`
 		: outcome.repaired > 0
 			? `${outcome.issues.length} todo file(s) repaired:`

@@ -456,7 +456,9 @@ class TodoDetailOverlayComponent implements Component {
 	}
 
 	private titleLine(width: number): string {
-		const titleText = this.todo.title ? ` ${this.todo.title} ` : ` Todo ${formatTodoId(this.todo.id)} `;
+		// A title can carry terminal control characters straight into the frame.
+		const title = sanitizeText(this.todo.title);
+		const titleText = title ? ` ${title} ` : ` Todo ${formatTodoId(this.todo.id)} `;
 		const titleWidth = visibleWidth(titleText);
 		if (titleWidth >= width) return this.theme.fg("accent", titleText.trim());
 		const left = Math.floor((width - titleWidth) / 2);

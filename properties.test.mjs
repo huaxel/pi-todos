@@ -8,7 +8,7 @@
  * contended todo has at most one writer at a time.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -321,34 +321,44 @@ check("concurrent writers never share the critical section and release their loc
 
 // --- mutations refuse what they cannot parse ---------------------------------
 
-// Front matter the scanner cannot read. Both shapes are unparseable by
+// Front matter the scanner cannot read. Three shapes, each unparseable by
 // construction rather than by luck: text that does not open with `{` is never
-// scanned for a JSON object, and a `{` with no closing brace has no end.
-const braceFreeArb = fc
-	.array(charArb, { maxLength: 24 })
-	.map((chars) => chars.join("").replace(/[{}]/g, ""));
-const malformedTodoArb = fc.oneof(
-	braceFreeArb,
-	fc.array(charArb, { maxLength: 24 }).map((chars) => `{${chars.join("").replace(/[{}]/g, "")}`),
-);
+// scanned for a JSON object, a `{` with no closing brace has no end, and a
+// balanced object with a trailing comma is not JSON. Only the last shape reaches
+// the `parseJsonObject` half of the guard, so it avoids quotes, which would leave
+// a string open and make the scanner find no end instead.
+const SIMPLE = [" ", "\t", "\n", "\r\n", ",", "#", "-", "a", "Z", "0", "9"];
+const malformedTodoArb = fc
+	.record({
+		shape: fc.constantFrom("no-brace", "unterminated", "trailing-comma"),
+		chars: fc.array(charArb, { maxLength: 24 }),
+		simple: fc.array(fc.constantFrom(...SIMPLE), { maxLength: 24 }),
+	})
+	.map(({ shape, chars, simple }) => {
+		const body = chars.join("").replace(/[{}]/g, "");
+		if (shape === "no-brace") return { content: body, reachesJson: false };
+		if (shape === "unterminated") return { content: `{${body}`, reachesJson: false };
+		return { content: `{${simple.join("")},}`, reachesJson: true };
+	});
 
-const MUTATIONS = [
+const WRITES = [
 	["update", (dir, id) => updateTodo(dir, id, { title: "renamed" }, { session: "writer" })],
 	["append", (dir, id) => appendTodoText(dir, id, "more notes", { session: "writer" })],
 	["claim", (dir, id) => claimTodoAssignment(dir, id, { session: "writer" })],
 	["release", (dir, id) => releaseTodoAssignment(dir, id, { session: "writer" })],
 	["close", (dir, id) => updateTodo(dir, id, { status: "closed" }, { session: "writer" })],
-	["delete", (dir, id) => deleteTodo(dir, id, { session: "writer" })],
 ];
 
 await fc.assert(
-	fc.asyncProperty(malformedTodoArb, async (content) => {
+	fc.asyncProperty(malformedTodoArb, async ({ content, reachesJson }) => {
 		const dir = freshDir();
 		const id = "abcdef03";
 		const file = path.join(dir, `${id}.md`);
 		// Guard the generator itself: a case that happens to parse would test the
-		// happy path under this name.
+		// happy path, and a case that names a shape the scanner cannot reach would
+		// leave half the guard unexercised.
 		const { frontMatter } = splitFrontMatter(content);
+		assert.equal(frontMatter !== "", reachesJson, `fixture shape is not what it claims: ${JSON.stringify(content)}`);
 		let parsed = null;
 		try {
 			parsed = frontMatter ? JSON.parse(frontMatter) : null;
@@ -358,7 +368,7 @@ await fc.assert(
 		assert.equal(parsed, null, `fixture is not malformed: ${JSON.stringify(content)}`);
 		writeFileSync(file, content);
 
-		for (const [name, mutate] of MUTATIONS) {
+		for (const [name, mutate] of WRITES) {
 			const outcome = await mutate(dir, id);
 			// Every writer reports the problem instead of writing it back.
 			assert.ok(isLocked(outcome), `${name} accepted malformed front matter`);
@@ -366,19 +376,26 @@ await fc.assert(
 			// The file is byte-identical, so no title, tag, or creation date was blanked.
 			assert.equal(readFileSync(file, "utf8"), content, `${name} rewrote the file`);
 		}
-		// A refused mutation leaves no lock and no trash entry behind.
+		// A refused write leaves no lock behind.
 		assert.deepEqual(
 			readdirSync(dir).filter((entry) => entry.endsWith(".lock")),
 			[],
 		);
-		assert.deepEqual(readdirSync(dir).filter((entry) => entry === ".trash"), []);
+		// Deleting only renames the file, so it is the one mutation that may proceed:
+		// it keeps the unreadable original intact in the trash instead of rewriting it.
+		const deleted = await deleteTodo(dir, id, { session: "writer" });
+		assert.ok(!isLocked(deleted), `delete refused malformed front matter: ${deleted?.error}`);
+		assert.equal(existsSync(file), false);
+		const trashed = readdirSync(path.join(dir, ".trash"));
+		assert.equal(trashed.length, 1);
+		assert.equal(readFileSync(path.join(dir, ".trash", trashed[0]), "utf8"), content);
 	}),
 	{ numRuns: 40 },
 );
-check("no mutation writes back a file whose front matter it could not parse");
+check("no write rewrites a file whose front matter it could not parse, and delete preserves it");
 
 await fc.assert(
-	fc.asyncProperty(malformedTodoArb, async (content) => {
+	fc.asyncProperty(malformedTodoArb, async ({ content }) => {
 		const dir = freshDir();
 		const id = "abcdef04";
 		const file = path.join(dir, `${id}.md`);
