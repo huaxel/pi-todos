@@ -32,6 +32,17 @@ const ctx = {
 };
 const run = (params) => def.execute("call1", params, new AbortController().signal, () => {}, ctx);
 const assert = (cond, msg) => { if (!cond) { console.log("FAIL:", msg); process.exit(1); } console.log("ok:", msg); };
+const FRAME_CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f]/;
+// A frame rendered while the process is attached to a terminal carries the
+// renderer's own SGR styling (color, bold, italic), which is not a leak. Only
+// sequences that came from content must never reach it, so drop the styling
+// before checking, and report the first line that actually failed: the whole
+// frame is under test, not line 1.
+const assertFrameHasNoControlCharacters = (frame, msg) => {
+  const plain = frame.replace(/\u001b\[[0-9;]*m/g, "");
+  const offender = plain.split("\n").find((line) => FRAME_CONTROL_CHARS.test(line));
+  assert(!offender, offender ? `${msg}: ${JSON.stringify(offender)}` : msg);
+};
 
 const a = await run({ action: "create", title: "Add tests", tags: ["qa"], body: "write tests" });
 assert(a.details.action === "create" && !a.details.error, "create #1");
@@ -635,8 +646,10 @@ assert(/due 2027-05-06/.test(overlayLines), `detail view shows the due date: ${o
 assert(/assigned: test-session/.test(overlayLines), "detail view names the assigned session");
 
 // A title carrying terminal control characters must not reach the frame: the
-// overlay draws its own border out of the title line.
-const bellTitle = "Bell\u0007Task\u001b[31m";
+// overlay draws its own border out of the title line. The payload holds both a
+// BEL and a sequence no styling emits (erase display), so a sanitizer that
+// stopped working cannot hide behind the renderer's own color codes.
+const bellTitle = "Bell\u0007Task\u001b[2J\u001b[31m";
 await run({ action: "update", id: dueId, title: bellTitle, force: true });
 let bellLines = "";
 let bellCalls = 0;
@@ -659,7 +672,10 @@ await todoCommand.handler(dueId.slice("TODO-".length), {
   } },
 });
 assert(/Bell/.test(bellLines), "the overlay still shows the title text");
-assert(!/[\u0000-\u0008\u000b-\u001f]/.test(bellLines), `no control characters in the overlay frame: ${JSON.stringify(bellLines.split("\n")[1])}`);
+assertFrameHasNoControlCharacters(bellLines, "no control characters in the overlay frame");
+// That border line is drawn with the injected theme, so it owes no styling at
+// all and can be held to the strictest reading.
+assert(!FRAME_CONTROL_CHARS.test(bellLines.split("\n")[1]), `the title border line carries no escape at all: ${JSON.stringify(bellLines.split("\n")[1])}`);
 
 // A body is file content too. Markdown would hand its escape sequences straight
 // to the terminal, so both the overlay and the tool's own rendering strip them
@@ -686,10 +702,7 @@ await todoCommand.handler(dueId.slice("TODO-".length), {
   } },
 });
 assert(/line one/.test(bodyLines) && /second/.test(bodyLines), "the overlay still shows the body lines");
-assert(
-  !/[\u0000-\u0008\u000b-\u001f]/.test(bodyLines),
-  `no control characters from the body: ${JSON.stringify(bodyLines.split("\n").find((line) => line.includes("line one")))}`,
-);
+assertFrameHasNoControlCharacters(bodyLines, "no control characters from the body");
 const renderedDetails = {
   content: [{ type: "text", text: "" }],
   details: { action: "get", todo: { id: dueId.slice("TODO-".length), title: "Body", tags: [], status: "open", created_at: "2026-01-01T00:00:00Z", body: "a\u001b[2Jb\n\u0007c" } },
