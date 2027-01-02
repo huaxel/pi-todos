@@ -41,6 +41,11 @@ jobs:
       # Packs the tarball and loads it, so a `files` entry that drops a module
       # fails here rather than after a user installs it.
       - run: node scripts/verify-tarball.mjs
+      # Runs after the tarball gate, which builds `dist/`. The suites simulate
+      # contention in one process; this spawns real ones, and a lost update is
+      # silent in the files until someone reads them back.
+      - name: Lock protocol under real contention
+        run: node scripts/stress-locks.mjs
       # The published tarball comes from the committed tree, so an uncommitted
       # change that the gate depends on would ship something unreviewed.
       - run: git diff --exit-code
