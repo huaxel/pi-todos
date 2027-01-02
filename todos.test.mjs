@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, unlinkSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync, unlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireLock, claimTodoAssignment, serializeValidateResult, updateTodo, validateTodos } from "./project-todo/store.mts";
+import { acquireLock, claimTodoAssignment, listTodos, serializeValidateResult, updateTodo, validateTodos } from "./project-todo/store.mts";
 import { DefaultResourceLoader, initTheme, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
@@ -387,26 +387,36 @@ assert(standalone("validate").status === 0, "a repaired backlog validates clean"
   console.log("ok: concurrent repairs write once and report the lock honestly");
 }
 
-// A file deleted while another session holds its lock is not a broken todo any
-// more, so it must not be reported as one, and a file that disappears mid-run
-// must not reject the whole validation.
+// An entry that is gone is not an unreadable todo. A dangling symlink makes the
+// directory list an id whose read fails with ENOENT every time, so this is
+// deterministic rather than a race: the scan used to record "unreadable".
 {
   const gone = path.join(tmp, "vanished-todo");
   mkdirSync(gone, { recursive: true });
-  const gonePath = path.join(gone, "aaaa0011.md");
-  writeFileSync(gonePath, "no front matter here\n" + "x".repeat(8 * 1024 * 1024));
-  writeFileSync(
-    path.join(gone, "aaaa0011.lock"),
-    JSON.stringify({ pid: 1, token: "held", session: "other", created_at: new Date().toISOString() }),
-  );
-  setTimeout(() => { if (existsSync(gonePath)) unlinkSync(gonePath); }, 1);
+  symlinkSync(path.join(gone, "missing-target.md"), path.join(gone, "aaaa0011.md"));
   const vanished = await validateTodos(gone, true);
-  assert(
-    vanished.issues.length === 0,
-    `a deleted todo is not an outstanding issue: ${JSON.stringify(vanished.issues)}`,
-  );
+  assert(vanished.issues.length === 0, `a vanished todo is not an issue: ${JSON.stringify(vanished.issues)}`);
+  assert((await listTodos(gone)).length === 0, "a vanished todo is not listed");
   rmSync(gone, { recursive: true, force: true });
-  console.log("ok: a todo deleted mid-run is not reported as broken");
+  console.log("ok: a todo whose file is gone is neither listed nor reported as broken");
+}
+
+// The locked read has no such deterministic trigger, so widen the window instead:
+// a stale lock with a large payload slows the steal, and the todo is deleted while
+// that runs. This can only fail spuriously if the read finishes first, in which
+// case the repair simply succeeds; what it pins down is that nothing throws.
+{
+  const raced = path.join(tmp, "vanished-mid-lock");
+  mkdirSync(raced, { recursive: true });
+  const racedPath = path.join(raced, "aaaa0012.md");
+  writeFileSync(racedPath, "no front matter here\n");
+  writeFileSync(path.join(raced, "aaaa0012.lock"), JSON.stringify({ pid: 1, token: "x".repeat(20 * 1024 * 1024), session: "s" }));
+  utimesSync(path.join(raced, "aaaa0012.lock"), new Date(old), new Date(old));
+  setTimeout(() => { if (existsSync(racedPath)) unlinkSync(racedPath); }, 2);
+  const outcome = await validateTodos(raced, true);
+  assert(outcome.repaired <= outcome.issues.length, "a repair never outnumbers the issues it fixes");
+  rmSync(raced, { recursive: true, force: true });
+  console.log("ok: a todo deleted while its lock is being taken does not throw");
 }
 
 // Deleting only renames the file, so a todo whose front matter no longer parses
