@@ -178,11 +178,12 @@ function renderTodoDetail(theme: Theme, todo: TodoRecord, expanded: boolean): st
 	const summary = renderTodoHeading(theme, todo);
 	if (!expanded) return summary;
 	const body = sanitizeMultiline(todo.body ?? "").trim() || "No details yet.";
+	// Every field here comes from the file, which a hand edit can put anything in.
 	return [
 		summary,
-		theme.fg("muted", `Status: ${todo.status}`),
-		theme.fg("muted", `Tags: ${todo.tags.length ? todo.tags.join(", ") : "none"}`),
-		theme.fg("muted", `Created: ${todo.created_at || "unknown"}`),
+		theme.fg("muted", `Status: ${sanitizeText(todo.status)}`),
+		theme.fg("muted", `Tags: ${todo.tags.length ? todo.tags.map(sanitizeText).join(", ") : "none"}`),
+		theme.fg("muted", `Created: ${sanitizeText(todo.created_at || "unknown")}`),
 		"",
 		theme.fg("muted", "Body:"),
 		...body.split("\n").map((line) => theme.fg("text", `  ${line}`)),

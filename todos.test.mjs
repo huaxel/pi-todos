@@ -642,6 +642,22 @@ const renderedDetails = {
 };
 const toolRendered = def.renderResult(renderedDetails, { expanded: true, isPartial: false }, theme).render(80).join("\n");
 assert(!/[\u0000-\u0008\u000b-\u001f]/.test(toolRendered), `no control characters in the tool's body rendering: ${JSON.stringify(toolRendered.slice(0, 80))}`);
+
+// A hand edit can put anything in status, tags, or created_at; the detail view
+// renders all of them, so all of them are sanitized.
+const hostileDetails = {
+  content: [{ type: "text", text: "" }],
+  details: {
+    action: "get",
+    todo: { id: "aaaa0051", title: "Hostile", tags: ["a\u001b[2Jb", "c\u0007d"], status: "open\u001b[31m", created_at: "2026-01-01\u001b[0m", body: "x" },
+  },
+};
+const hostileRendered = def.renderResult(hostileDetails, { expanded: true, isPartial: false }, theme).render(80).join("\n");
+assert(
+  !/[\u0000-\u0008\u000b-\u001f]/.test(hostileRendered),
+  `no control characters from status, tags, or created_at: ${JSON.stringify(hostileRendered.split("\n").slice(1, 4))}`,
+);
+assert(/a \[2Jb/.test(hostileRendered) && /open \[31m/.test(hostileRendered), "the fields still read as written, minus the escapes");
 await run({ action: "delete", id: dueId, force: true });
 await run({ action: "delete", id: externalId });
 
