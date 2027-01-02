@@ -470,13 +470,16 @@ class TodoDetailOverlayComponent implements Component {
 	private metaLine(): string {
 		const { theme, todo } = this;
 		const separator = theme.fg("muted", " • ");
-		return (
-			theme.fg("accent", formatTodoId(todo.id)) +
-			separator +
-			theme.fg(isTodoClosed(todo.status) ? "dim" : "success", todo.status) +
-			separator +
-			theme.fg("muted", todo.tags.length ? todo.tags.join(", ") : "no tags")
-		);
+		const parts = [
+			theme.fg("accent", formatTodoId(todo.id)),
+			theme.fg(isTodoClosed(todo.status) ? "dim" : "success", sanitizeText(todo.status)),
+			theme.fg("muted", todo.tags.length ? todo.tags.map(sanitizeText).join(", ") : "no tags"),
+		];
+		// The detail view is where the due date and the claim matter most, so it
+		// carries what the heading shows rather than a third, shorter summary.
+		if (todo.due) parts.push(theme.fg("warning", `due ${sanitizeText(todo.due).slice(0, 10)}`));
+		if (todo.assigned_to_session) parts.push(theme.fg("dim", `assigned: ${sanitizeText(todo.assigned_to_session)}`));
+		return parts.join(separator);
 	}
 
 	private actionLine(): string {

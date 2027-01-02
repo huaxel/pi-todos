@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireLock, claimTodoAssignment, updateTodo } from "./project-todo/store.mts";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, initTheme, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(tmpdir(), "todos-test-"));
@@ -441,6 +441,43 @@ await todoCommand.handler("", {
   } },
 });
 assert(tuiLines?.includes("Outside Pi"), "/todos TUI renders a CLI-created todo through the loaded package");
+
+// The detail view is where a due date and a claim matter most. Drive the real
+// component chain: selector -> action menu -> view overlay.
+const dueDue = await run({ action: "create", title: "Due soon", due: "2027-05-06" });
+const dueId = dueDue.details.todo.id;
+await run({ action: "claim", id: dueId });
+let selectorLines = "";
+let overlayLines = "";
+let overlays = 0;
+// The detail overlay renders Markdown, which reads the active theme. Outside Pi
+// that theme is uninitialized, so the components below would throw instead of
+// rendering; initialize it once for the whole suite.
+initTheme("dark");
+
+await todoCommand.handler(dueId.slice("TODO-".length), {
+  ...ctx, mode: "tui", hasUI: true,
+  ui: { ...ctx.ui, custom: async factory => {
+    const component = factory(
+      { requestRender() {}, terminal: { rows: 40, columns: 100 } },
+      theme,
+      { matches: (key, action) => key === action },
+      () => {},
+    );
+    if (overlays++ === 0) {
+      selectorLines = component.render(100).join("\n");
+      component.handleInput("tui.select.confirm");
+      component.handleInput("\r");
+    } else {
+      overlayLines = component.render(100).join("\n");
+      component.handleInput("tui.select.cancel");
+    }
+  } },
+});
+assert(/\[due 2027-05-06\]/.test(selectorLines), `selector shows the due date: ${selectorLines.slice(0, 120)}`);
+assert(/due 2027-05-06/.test(overlayLines), `detail view shows the due date: ${overlayLines.split("\n").slice(1, 3).join(" | ")}`);
+assert(/assigned: test-session/.test(overlayLines), "detail view names the assigned session");
+await run({ action: "delete", id: dueId, force: true });
 await run({ action: "delete", id: externalId });
 
 // Real Git fixtures: verify ignore precedence and index membership, not just file text.
