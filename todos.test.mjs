@@ -393,12 +393,20 @@ assert(standalone("validate").status === 0, "a repaired backlog validates clean"
 {
   const gone = path.join(tmp, "vanished-todo");
   mkdirSync(gone, { recursive: true });
-  symlinkSync(path.join(gone, "missing-target.md"), path.join(gone, "aaaa0011.md"));
-  const vanished = await validateTodos(gone, true);
+  let linked = true;
+  try {
+    // Windows refuses symbolic links without the privilege; skip rather than fail.
+    symlinkSync(path.join(gone, "missing-target.md"), path.join(gone, "aaaa0011.md"));
+  } catch (error) {
+    linked = false;
+    if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+    console.log("skip: this platform will not create a symbolic link for the vanished-todo case");
+  }
+  const vanished = linked ? await validateTodos(gone, true) : { issues: [] };
   assert(vanished.issues.length === 0, `a vanished todo is not an issue: ${JSON.stringify(vanished.issues)}`);
   assert((await listTodos(gone)).length === 0, "a vanished todo is not listed");
   rmSync(gone, { recursive: true, force: true });
-  console.log("ok: a todo whose file is gone is neither listed nor reported as broken");
+  if (linked) console.log("ok: a todo whose file is gone is neither listed nor reported as broken");
 }
 
 // The locked read has no such deterministic trigger, so widen the window instead:
@@ -421,6 +429,14 @@ assert(standalone("validate").status === 0, "a repaired backlog validates clean"
 
 // Deleting only renames the file, so a todo whose front matter no longer parses
 // can still be removed; the unreadable original survives in the trash.
+const claimedCorrupt = '{"id":"beefcafe","title":"Real title","assigned_to_session":"someone-else",}\n';
+writeFileSync(path.join(td, "beefcafe.md"), claimedCorrupt);
+const foreignDelete = standalone("delete", "beefcafe");
+assert(
+  foreignDelete.status !== 0 && /assigned to session someone-else/.test(foreignDelete.stderr),
+  `delete still respects the claim a corrupt file names: ${foreignDelete.stderr.trim()}`,
+);
+assert(readFileSync(path.join(td, "beefcafe.md"), "utf8") === claimedCorrupt, "a refused delete leaves the file alone");
 const undeletable = path.join(td, "beefcafe.md");
 const undeletableContent = '{\n  "title": "Real title",\n}\n\nbody\n';
 writeFileSync(undeletable, undeletableContent);

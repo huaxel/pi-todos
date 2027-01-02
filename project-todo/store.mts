@@ -232,6 +232,18 @@ export function parseTodoContent(content: string, id: string): TodoRecord {
 	};
 }
 
+/** Best-effort read of `assigned_to_session` from front matter that does not parse. */
+function recoverAssignment(content: string): string | undefined {
+	const match = /"assigned_to_session"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(splitFrontMatter(content).frontMatter || content.slice(0, 4096));
+	if (!match) return undefined;
+	try {
+		const value = JSON.parse(`"${match[1]}"`) as string;
+		return value.trim() ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function serializeTodo(todo: TodoRecord): string {
 	const frontMatter = JSON.stringify(
 		{
@@ -548,6 +560,9 @@ async function mutateTodo(
 	owner: TodoLockOwner,
 	force: boolean,
 	fn: (todo: TodoRecord, filePath: string) => Promise<TodoResult>,
+	// `allowUnparseable` is for a callback that renames the file and never writes the
+	// record back - only `deleteTodo` does. Anything that writes would blank the
+	// fields the parse could not read, which is exactly what the guard prevents.
 	options: { allowUnparseable?: boolean } = {},
 ): Promise<TodoResult> {
 	const validated = validateTodoId(rawId);
@@ -573,9 +588,11 @@ async function mutateTodo(
 				return { error: `Todo ${formatTodoId(id)} has malformed front matter. Run validate --repair first.` };
 			}
 			// Deleting matches a file by name and never rewrites it, so it needs no
-			// parsed fields; ownership cannot be read, but the move to .trash is
-			// reversible and the file is unusable to every other operation anyway.
-			return fn(parseTodoContent(content, id), filePath);
+			// parsed fields. The claim is the one rule it must still respect, and a
+			// corrupt file usually still names its session, so recover that much.
+			const record = parseTodoContent(content, id);
+			record.assigned_to_session = recoverAssignment(content) ?? record.assigned_to_session;
+			return fn(record, filePath);
 		}
 		return fn(parseTodoContent(content, id), filePath);
 	}, force);
@@ -805,7 +822,13 @@ export async function validateTodos(
 			const backupDir = path.join(todosDir, ".trash", "backups");
 			await fs.mkdir(backupDir, { recursive: true });
 			const backupPath = path.join(backupDir, `${id}-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
-			await fs.rename(filePath, backupPath);
+			try {
+				await fs.rename(filePath, backupPath);
+			} catch (error) {
+				// Deleted between the read and the move: nothing left to repair.
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+				throw error;
+			}
 			const todo = parseTodoContent(latest, id);
 			if (!hadValidFrontMatter && !todo.body.trim()) todo.body = latest;
 			if (validateTodoFields({ status: todo.status })) todo.status = "open";
